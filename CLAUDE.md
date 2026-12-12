@@ -46,6 +46,7 @@ Apply this to every change:
   - The workflow's only secret is the repo secret `ANTHROPIC_API_KEY`. It isn't read when no PR has a user-facing note.
   - Its token is read-only (`contents: read`, `pull-requests: read`).
   - PR text reaches Claude inside `<release_notes>` tags, and the system prompt tells Claude to treat it as data.
+  - Notes longer than `MAX_NOTE_CHARS` (500) are never sent to Claude. They're listed in the summary instead, so the input cost stays capped. PR authors can edit a description after it merges, so the human sign-off is the real protection against injected text.
 
 ## Configuration
 

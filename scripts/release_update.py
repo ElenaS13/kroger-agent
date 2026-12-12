@@ -27,6 +27,10 @@ MODEL = "claude-opus-5-5"
 NOTE_HEADING = "## release note"  # compared case-insensitively
 NONE_NOTE = "none"
 EXCLUDED_LABELS = frozenset({"internal", "dependencies"})
+# A release note should be one sentence. Longer ones are not sent to Claude: PR
+# authors can edit descriptions after merge, so this caps both the cost and the
+# room for injected instructions. They are listed in the summary instead.
+MAX_NOTE_CHARS = 500
 PAGE_SIZE = 100
 EARLIEST = datetime.min.replace(tzinfo=UTC)
 
@@ -78,6 +82,7 @@ class Note(_Frozen):
 class Notes(_Frozen):
     notes: tuple[Note, ...]
     missing: tuple[PullRequest, ...]  # user-facing PRs with no release-note section
+    too_long: tuple[PullRequest, ...] = ()  # notes over MAX_NOTE_CHARS, not sent
 
 
 _RELEASES = TypeAdapter(tuple[Release, ...])
@@ -142,6 +147,7 @@ def categorize(pr: PullRequest) -> Category | None:
 def collect_notes(prs: Iterable[PullRequest]) -> Notes:
     notes: list[Note] = []
     missing: list[PullRequest] = []
+    too_long: list[PullRequest] = []
     for pr in sorted(prs, key=lambda p: p.number):
         category = categorize(pr)
         if category is None:
@@ -149,9 +155,13 @@ def collect_notes(prs: Iterable[PullRequest]) -> Notes:
         section = release_note_section(pr.body)
         if section is None:
             missing.append(pr)
-        elif not is_none_note(section):
+        elif is_none_note(section):
+            continue
+        elif len(section) > MAX_NOTE_CHARS:
+            too_long.append(pr)
+        else:
             notes.append(Note(pr=pr.number, category=category, text=section))
-    return Notes(notes=tuple(notes), missing=tuple(missing))
+    return Notes(notes=tuple(notes), missing=tuple(missing), too_long=tuple(too_long))
 
 
 def release_window(gh: httpx.Client, repo: str, tag: str) -> tuple[datetime, datetime]:
@@ -232,7 +242,12 @@ def draft_update(client: anthropic.Anthropic, tag: str, notes: Iterable[Note]) -
 
 def render_summary(tag: str, draft: str | None, result: Notes) -> str:
     out = [f"## Stakeholder update draft for {tag}", ""]
-    if draft is None:
+    if draft is None and result.too_long:
+        out.append(
+            "No notes could be sent to Claude. Write the update by hand from the"
+            " PRs listed below."
+        )
+    elif draft is None:
         out.append(
             "No user-facing changes in this release, so there is nothing to announce."
         )
@@ -254,6 +269,13 @@ def render_summary(tag: str, draft: str | None, result: Notes) -> str:
             "",
             "### PRs with no release-note section (not included above)",
             *(f"- #{pr.number} {pr.title}" for pr in result.missing),
+        ]
+    if result.too_long:
+        out += [
+            "",
+            f"### Release notes over {MAX_NOTE_CHARS} characters"
+            " (not sent to Claude, not included above)",
+            *(f"- #{pr.number} {pr.title}" for pr in result.too_long),
         ]
     return "\n".join(out) + "\n"
 
