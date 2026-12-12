@@ -29,3 +29,9 @@ dev = [
     "respx>=0.23.1",
     "ruff>=0.17.7",
 ]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "S", "PT", "DTZ"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]  # assert; fake test credentials
