@@ -13,7 +13,7 @@ uv sync                                  # install deps + dev group (mypy, pytes
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent                      # console script -> kroger_agent:main (currently a placeholder)
 uv run ruff check . && uv run ruff format .
-uv run mypy --strict src tests
+uv run mypy --strict src tests scripts
 uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
 ```
 
@@ -38,6 +38,16 @@ Apply this to every change:
 - No secrets in code, logs or tests.
 - Errors are handled or raised with a clear message, never swallowed.
 
+## Pull requests
+
+- Every PR body ends its description with the section from `.github/pull_request_template.md`: `## Release note (user-facing, plain language)`, then one sentence a non-engineer understands, or `none` for internal changes. `gh pr create --body`/`--body-file` skips the template, so add the section by hand.
+- Every PR gets exactly one label: `feature`, `fix`, `breaking`, `internal` or `dependencies`. `.github/release.yml` uses these labels to sort GitHub's generated release notes into sections. `internal` and `dependencies` PRs are left out of the notes.
+- When a release is published, `.github/workflows/release-update.yml` runs `scripts/release_update.py`. The script collects the release-note lines of PRs merged since the previous release and asks Claude (`claude-opus-5-5`, server-side refusal fallbacks on) for a short stakeholder update: action needed, what's new, what's fixed. The draft appears **only in the workflow run summary**, together with the notes it came from and any PRs missing a note. A person reviews it and posts it to Slack by hand, because release notes are a promise to users. Don't make it post automatically.
+  - The workflow's only secret is the repo secret `ANTHROPIC_API_KEY`. It isn't read when no PR has a user-facing note.
+  - Its token is read-only (`contents: read`, `pull-requests: read`).
+  - PR text reaches Claude inside `<release_notes>` tags, and the system prompt tells Claude to treat it as data.
+  - Notes longer than `MAX_NOTE_CHARS` (500) are never sent to Claude. They're listed in the summary instead, so the input cost stays capped. PR authors can edit a description after it merges, so the human sign-off is the real protection against injected text.
+
 ## Configuration
 
 Credentials come from environment variables. Entry points (currently only the `__main__` block in `client.py`) call `load_dotenv()` to fill them from `.env` (gitignored). Importing the client never loads `.env`; a test checks this.
@@ -57,5 +67,6 @@ Credentials come from environment variables. Entry points (currently only the `_
 - Tokens are not cached or refreshed. Every `get_token()` call requests a new one.
 - Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. An autouse fixture in `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` for every test with `monkeypatch`. Because nothing loads `.env` on import, the real values never reach the tests.
 - `.pre-commit-config.yaml` pins remote hooks to full commit SHAs, with the version in a `# frozen:` comment. `tests/test_precommit_config.py` fails if a `rev:` is a tag. Update with `uv run pre-commit autoupdate --freeze`, then check the result: it picks the newest tag reachable from each repo's default branch, which can be older than the newest release.
+- `scripts/` holds repo tooling that isn't part of the `kroger_agent` package. pytest finds it through `pythonpath = ["scripts"]` in `pyproject.toml`, and mypy checks it. Tests for `release_update.py` mock GitHub with respx. They replace the Anthropic client with a fake object, because the SDK sends through `httpx2`, which respx doesn't intercept.
 - CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `main` with a read-only token and no secrets. It runs `uv sync --locked`, the four local checks (ruff check, ruff format --check, mypy --strict, pytest) and `pip-audit` on the exported lock file. Every `uses:` must be `owner/repo@<40-char SHA>  # vX.Y.Z`; `tests/test_github_actions.py` fails otherwise. Dependabot (`.github/dependabot.yml`) updates uv deps and the action pins weekly.
 - `src/kroger_agent/__init__.py:main` is still the `uv init` placeholder. It is not yet connected to the client.
