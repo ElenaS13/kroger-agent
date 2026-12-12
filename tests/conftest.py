@@ -1,11 +1,14 @@
 """Shared test setup.
 
-Fake credentials are set before any test module imports the client. The
-client calls load_dotenv() on import, and load_dotenv() never overrides
-variables that are already set, so the real .env values are never used in tests.
+Every test gets fake Kroger credentials in its environment. Importing the
+client does not load .env, so the real values never reach the tests, and any
+credentials exported in the shell are overridden here.
 """
 
-import os
+import pytest
 
-os.environ["KROGER_CLIENT_ID"] = "test-id"
-os.environ["KROGER_CLIENT_SECRET"] = "test-secret"
+
+@pytest.fixture(autouse=True)
+def fake_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KROGER_CLIENT_ID", "test-id")
+    monkeypatch.setenv("KROGER_CLIENT_SECRET", "test-secret")

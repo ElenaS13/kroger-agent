@@ -26,9 +26,21 @@ uv run pytest                            # single test: uv run pytest tests/test
 - Never read, print or commit `.env` or any other secrets.
 - Before making a change, explain what it is and why.
 
+## Review checklist
+
+Apply this to every change:
+
+- Money is `Decimal`, never `float`. Display it with `:.2f`.
+- No magic values: use `None` or an enum as a sentinel, never `0` or `""`.
+- Every optional field has a comment saying when it's missing.
+- Models are immutable: `frozen=True`, and tuples instead of lists.
+- Every assumption about API data has a test.
+- No secrets in code, logs or tests.
+- Errors are handled or raised with a clear message, never swallowed.
+
 ## Configuration
 
-Credentials come from `.env` (gitignored), loaded by `python-dotenv` when `client.py` is imported:
+Credentials come from environment variables. Entry points (currently only the `__main__` block in `client.py`) call `load_dotenv()` to fill them from `.env` (gitignored). Importing the client never loads `.env`; a test checks this.
 - `KROGER_CLIENT_ID`
 - `KROGER_CLIENT_SECRET`
 
@@ -39,9 +51,10 @@ Credentials come from `.env` (gitignored), loaded by `python-dotenv` when `clien
   - `find_store(token, zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
   - `search(token, term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
-  - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case.
+  - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
   - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper.
-  - Prices live on `Product.items[].price` (`regular`, `promo`; `promo` is 0 when there's no promotion), stored as `Decimal`. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
+  - Prices live on `Product.items[].price` (`regular`, `promo`), stored as `Decimal`. `regular` must be > 0 and `promo` >= 0; Kroger's promo `0` ("no promotion") is turned into `None`. `items` is a tuple. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
 - Tokens are not cached or refreshed. Every `get_token()` call requests a new one.
-- Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` before the client is imported. `load_dotenv()` doesn't override variables that are already set, so the real `.env` values never reach the tests. Keep that file loaded before anything imports `kroger_agent.client`.
+- Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. An autouse fixture in `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` for every test with `monkeypatch`. Because nothing loads `.env` on import, the real values never reach the tests.
+- `.pre-commit-config.yaml` pins remote hooks to full commit SHAs, with the version in a `# frozen:` comment. `tests/test_precommit_config.py` fails if a `rev:` is a tag. Update with `uv run pre-commit autoupdate --freeze`, then check the result: it picks the newest tag reachable from each repo's default branch, which can be older than the newest release.
 - `src/kroger_agent/__init__.py:main` is still the `uv init` placeholder. It is not yet connected to the client.

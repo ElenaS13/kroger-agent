@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic.alias_generators import to_camel
 
 
@@ -13,11 +13,15 @@ class KrogerModel(BaseModel):
 
 
 class Token(BaseModel):
-    """OAuth2 token response. Its keys are already snake_case."""
+    """OAuth2 token response. Its keys are already snake_case.
 
-    model_config = ConfigDict(frozen=True)
+    The token is a SecretStr so it is masked in repr, logs and tracebacks, and
+    hide_input_in_errors keeps a malformed reply out of ValidationError messages.
+    """
 
-    access_token: str
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    access_token: SecretStr
 
 
 class Location(KrogerModel):
@@ -26,8 +30,14 @@ class Location(KrogerModel):
 
 
 class Price(KrogerModel):
-    regular: Decimal
-    promo: Decimal = Decimal(0)  # Kroger sends 0 when there is no promotion
+    regular: Decimal = Field(gt=0)
+    promo: Decimal | None = Field(default=None, ge=0)  # None when no promotion
+
+    @field_validator("promo")
+    @classmethod
+    def _zero_promo_is_none(cls, value: Decimal | None) -> Decimal | None:
+        """Kroger sends promo 0 for "no promotion"; store that as None."""
+        return None if value == 0 else value
 
 
 class Item(KrogerModel):
@@ -36,7 +46,7 @@ class Item(KrogerModel):
 
 class Product(KrogerModel):
     description: str
-    items: list[Item] = []
+    items: tuple[Item, ...] = ()
 
     @property
     def price(self) -> Price | None:

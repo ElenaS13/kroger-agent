@@ -1,18 +1,21 @@
 """Tests for the Kroger API client. All HTTP is mocked with respx."""
 
 import base64
+import importlib
 from decimal import Decimal
 from urllib.parse import parse_qs
 
+import dotenv
 import httpx
 import pytest
 import respx
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from kroger_agent.client import BASE, find_store, get_token, search
-from kroger_agent.models import Token
+import kroger_agent.client
+from kroger_agent.client import BASE, find_store, format_price, get_token, search
+from kroger_agent.models import Price, Token
 
-TOKEN = Token(access_token="test-token")
+TOKEN = Token(access_token=SecretStr("test-token"))
 
 
 def test_get_token_uses_client_credentials(respx_mock: respx.MockRouter) -> None:
@@ -22,7 +25,7 @@ def test_get_token_uses_client_credentials(respx_mock: respx.MockRouter) -> None
 
     token = get_token()
 
-    assert token.access_token == "abc"
+    assert token.access_token.get_secret_value() == "abc"
     request = route.calls.last.request
     expected = base64.b64encode(b"test-id:test-secret").decode()
     assert request.headers["Authorization"] == f"Basic {expected}"
@@ -99,10 +102,40 @@ def test_search_parses_products_and_prices(respx_mock: respx.MockRouter) -> None
     assert no_price is None
     assert second_item is not None
     assert second_item.regular == Decimal("3.19")
-    assert second_item.promo == Decimal(0)
+    assert second_item.promo is None  # Kroger's 0 means "no promotion"
 
     request = route.calls.last.request
     assert request.headers["Authorization"] == "Bearer test-token"
     assert request.url.params["filter.term"] == "milk"
     assert request.url.params["filter.locationId"] == "70300022"
     assert request.url.params["filter.limit"] == "5"
+
+
+@pytest.mark.parametrize(
+    ("price", "expected"),
+    [
+        (Price(regular=Decimal(5)), "$5.00"),
+        (Price(regular=Decimal("4.99")), "$4.99"),
+        (Price(regular=Decimal("3.5")), "$3.50"),
+        (None, "no price"),
+    ],
+)
+def test_format_price_always_shows_two_decimals(
+    price: Price | None, expected: str
+) -> None:
+    assert format_price(price) == expected
+
+
+def test_importing_client_does_not_load_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_load_dotenv(*args: object, **kwargs: object) -> bool:
+        calls.append("called")
+        return True
+
+    with monkeypatch.context() as m:
+        m.setattr(dotenv, "load_dotenv", fake_load_dotenv)
+        importlib.reload(kroger_agent.client)
+    importlib.reload(kroger_agent.client)  # restore the real load_dotenv binding
+
+    assert calls == []
