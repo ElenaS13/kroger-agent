@@ -13,8 +13,8 @@ uv sync                                  # install deps + dev group (mypy, pytes
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent                      # console script -> kroger_agent:main (currently a placeholder)
 uv run ruff check . && uv run ruff format .
-uv run mypy --strict src
-uv run pytest                            # no tests yet; single test: uv run pytest path/to/test_x.py::test_name
+uv run mypy --strict src tests
+uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
 ```
 
 ## Standards
@@ -34,10 +34,14 @@ Credentials come from `.env` (gitignored), loaded by `python-dotenv` when `clien
 
 ## Architecture
 
-- `src/kroger_agent/client.py` holds plain functions using synchronous `httpx`:
-  - `get_token()`: OAuth2 **client-credentials** grant with scope `product.compact`. This only allows public product and location data. Cart or user endpoints would need the authorization-code flow and other scopes.
-  - `find_store(token, zip_code)`: `/locations`, returns the nearest store. Its `locationId` is needed for product search, because prices and stock are per store.
-  - `search(token, term, location_id)`: `/products`, returns up to 5 matches.
-- Each call does `raise_for_status()` and returns raw JSON `dict`s. `pydantic` is a dependency but has no models yet.
+- `src/kroger_agent/client.py` holds plain functions using synchronous `httpx`. Each one calls `raise_for_status()` and then parses the reply with `Model.model_validate_json(r.content)`:
+  - `get_token() -> Token`: OAuth2 **client-credentials** grant with scope `product.compact`. This only allows public product and location data. Cart or user endpoints would need the authorization-code flow and other scopes.
+  - `find_store(token, zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
+  - `search(token, term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
+- `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
+  - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case.
+  - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper.
+  - Prices live on `Product.items[].price` (`regular`, `promo`; `promo` is 0 when there's no promotion), stored as `Decimal`. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
 - Tokens are not cached or refreshed. Every `get_token()` call requests a new one.
+- Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` before the client is imported. `load_dotenv()` doesn't override variables that are already set, so the real `.env` values never reach the tests. Keep that file loaded before anything imports `kroger_agent.client`.
 - `src/kroger_agent/__init__.py:main` is still the `uv init` placeholder. It is not yet connected to the client.
