@@ -34,3 +34,20 @@ jobs:
           claude-model: claude-opus-5-5
           claudecode-timeout: 15
           comment-pr: true
+
+      # The action reports success even when its scan fails (for example on an
+      # API error), so check its results file. No file means the scan was
+      # skipped: the action scans each PR once and leaves a marker in the cache.
+      - name: Fail if the security scan errored
+        run: |
+          results="$GITHUB_WORKSPACE/claudecode-results.json"
+          if [ ! -f "$results" ]; then
+            echo "::notice::No security scan ran for this commit: this PR was already scanned (marker in the Actions cache)."
+            exit 0
+          fi
+          if jq -e '.error' "$results" > /dev/null; then
+            echo "::error::Security review did not complete: $(jq -r '.error' "$results" | head -c 300)"
+            echo "::error::To rescan this PR, delete its cache marker: gh cache list --key claudecode- then gh cache delete <key>"
+            exit 1
+          fi
+          echo "Security review completed with $(jq -r '.findings // [] | length' "$results") finding(s)."
