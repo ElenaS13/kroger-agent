@@ -1,12 +1,16 @@
+import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from decimal import Decimal
+from operator import attrgetter
 from typing import NamedTuple, Self
 
 import httpx
 from dotenv import load_dotenv
 
 from kroger_agent.models import (
+    Deal,
     Location,
     LocationsResponse,
     Price,
@@ -17,6 +21,12 @@ from kroger_agent.models import (
 
 BASE = "https://api.kroger.com/v1"
 MAX_REFRESH_MARGIN = 60  # seconds before expiry to fetch a new token
+PAGE_SIZE = 50  # Kroger's maximum filter.limit
+# Caps one search at 250 products. The last page starts at 200; Kroger rejects
+# filter.start above 250 with a 400.
+MAX_PAGES = 5
+
+log = logging.getLogger(__name__)
 
 
 def _auth_headers(token: Token) -> dict[str, str]:
@@ -99,6 +109,66 @@ class KrogerClient:
             },
         )
         return ProductsResponse.model_validate_json(r.content).data
+
+    def search_all(self, term: str, location_id: str) -> tuple[Deal, ...]:
+        """Every match for `term` at the store, up to MAX_PAGES pages, best deals first.
+
+        Pages are requested with a 0-based `filter.start` offset. Kroger's docs
+        say 1..250, but a live call with 0 returned the first result. Term search is
+        fuzzy and its order can shift between requests, so a product seen on
+        two pages is kept once.
+        """
+        seen: dict[str, Deal] = {}
+        for page in range(MAX_PAGES):
+            start = page * PAGE_SIZE
+            r = self._get(
+                "/products",
+                {
+                    "filter.term": term,
+                    "filter.locationId": location_id,
+                    "filter.limit": PAGE_SIZE,
+                    "filter.start": start,
+                },
+            )
+            reply = ProductsResponse.model_validate_json(r.content)
+            for product in reply.data:
+                seen.setdefault(product.product_id, Deal.from_product(product))
+            pagination = reply.meta.pagination if reply.meta else None
+            if len(reply.data) < PAGE_SIZE or (
+                pagination is not None and start + PAGE_SIZE >= pagination.total
+            ):
+                break
+        else:
+            log.warning(
+                "search_all(%r) stopped at the %d-page cap; more results exist",
+                term,
+                MAX_PAGES,
+            )
+        return _best_first(seen.values())
+
+
+def _best_first(deals: Iterable[Deal]) -> tuple[Deal, ...]:
+    """On sale by % off (highest first), then other priced, then unpriced.
+
+    Ties sort by description so the order is the same on every run.
+    """
+    on_sale: list[tuple[Decimal, Deal]] = []
+    priced: list[Deal] = []
+    unpriced: list[Deal] = []
+    for d in deals:
+        if d.pct_off is not None:
+            on_sale.append((d.pct_off, d))
+        elif d.regular is not None:
+            priced.append(d)
+        else:
+            unpriced.append(d)
+    on_sale.sort(key=lambda pair: (-pair[0], pair[1].description))
+    by_name = attrgetter("description")
+    return (
+        *(d for _, d in on_sale),
+        *sorted(priced, key=by_name),
+        *sorted(unpriced, key=by_name),
+    )
 
 
 def format_price(price: Price | None) -> str:

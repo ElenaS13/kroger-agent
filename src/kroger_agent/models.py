@@ -1,6 +1,6 @@
 """Pydantic models for the parts of the Kroger API responses the client uses."""
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic.alias_generators import to_camel
@@ -46,6 +46,7 @@ class Item(KrogerModel):
 
 
 class Product(KrogerModel):
+    product_id: str  # always sent by Kroger; required because search_all dedups on it
     description: str
     items: tuple[Item, ...] = ()
 
@@ -55,9 +56,58 @@ class Product(KrogerModel):
         return next((i.price for i in self.items if i.price is not None), None)
 
 
+class Pagination(KrogerModel):
+    # Kroger also sends start and limit; only total is used, so only it is modeled.
+    total: int = Field(ge=0)  # matches Kroger reports; seen capped at 1000
+
+
+class Meta(KrogerModel):
+    pagination: Pagination | None = None  # absent in Kroger's doc examples
+
+
 class LocationsResponse(KrogerModel):
     data: list[Location]
 
 
 class ProductsResponse(KrogerModel):
     data: list[Product]
+    meta: Meta | None = None  # absent in Kroger's doc examples
+
+
+class Deal(BaseModel):
+    """A product's prices at one store, with the discount worked out.
+
+    Built by search_all, not parsed from the API, so it has no camelCase aliases.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    product_id: str
+    description: str
+    regular: Decimal | None  # None when the product has no price at the store
+    promo: Decimal | None  # None when not on sale (no promo, or promo >= regular)
+    pct_off: Decimal | None  # None when not on sale; percent, to 0.1
+
+    @classmethod
+    def from_product(cls, product: Product) -> "Deal":
+        price = product.price
+        regular = price.regular if price else None
+        promo = price.promo if price else None
+        if regular is None or promo is None or promo >= regular:
+            promo = None
+            pct_off = None
+        else:
+            pct_off = ((regular - promo) / regular * 100).quantize(
+                Decimal("0.1"), rounding=ROUND_HALF_UP
+            )
+        return cls(
+            product_id=product.product_id,
+            description=product.description,
+            regular=regular,
+            promo=promo,
+            pct_off=pct_off,
+        )
+
+    @property
+    def on_sale(self) -> bool:
+        return self.pct_off is not None
