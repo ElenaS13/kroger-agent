@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from kroger_agent.models import Price, Product, Token
+from kroger_agent.models import Deal, Price, Product, ProductsResponse, Token
 
 
 @pytest.mark.parametrize(
@@ -25,7 +25,8 @@ def test_promo_zero_or_missing_is_none(
 
 def test_product_items_are_an_immutable_tuple() -> None:
     product = Product.model_validate_json(
-        b'{"description": "Milk", "items": [{"price": {"regular": 4.99}}]}'
+        b'{"productId": "1", "description": "Milk",'
+        b' "items": [{"price": {"regular": 4.99}}]}'
     )
 
     assert isinstance(product.items, tuple)
@@ -34,7 +35,7 @@ def test_product_items_are_an_immutable_tuple() -> None:
 
 
 def test_product_items_default_to_empty_tuple() -> None:
-    product = Product.model_validate_json(b'{"description": "Milk"}')
+    product = Product.model_validate_json(b'{"productId": "1", "description": "Milk"}')
 
     assert product.items == ()
     assert product.price is None
@@ -72,3 +73,76 @@ def test_token_rejects_non_positive_expires_in(expires_in: int) -> None:
     payload = f'{{"access_token": "fake-token-value", "expires_in": {expires_in}}}'
     with pytest.raises(ValidationError):
         Token.model_validate_json(payload)
+
+
+def test_product_requires_product_id() -> None:
+    """search_all removes duplicates by productId, so it must always be there."""
+    with pytest.raises(ValidationError):
+        Product.model_validate_json(b'{"description": "Milk"}')
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_total"),
+    [
+        (b'{"pagination": {"start": 0, "limit": 50, "total": 1000}}', 1000),
+        (b"{}", None),  # Kroger's doc examples show an empty meta
+        # Only total is read, so odd or missing start/limit must not fail a search
+        (b'{"pagination": {"start": 0, "limit": 0, "total": 0, "x": 1}}', 0),
+        (b'{"pagination": {"total": 7}}', 7),
+    ],
+)
+def test_products_meta_pagination_is_optional(
+    meta: bytes, expected_total: int | None
+) -> None:
+    reply = ProductsResponse.model_validate_json(b'{"data": [], "meta": ' + meta + b"}")
+
+    assert reply.meta is not None
+    pagination = reply.meta.pagination
+    assert (pagination.total if pagination else None) == expected_total
+
+
+def test_products_meta_can_be_absent() -> None:
+    assert ProductsResponse.model_validate_json(b'{"data": []}').meta is None
+
+
+def _deal(price: str) -> Deal:
+    items = f'[{{"price": {price}}}]' if price else "[]"
+    return Deal.from_product(
+        Product.model_validate_json(
+            f'{{"productId": "1", "description": "Milk", "items": {items}}}'
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("price", "regular", "promo", "pct_off"),
+    [
+        ('{"regular": 4.00, "promo": 3.00}', "4.00", "3.00", "25.0"),
+        ('{"regular": 3.00, "promo": 2.00}', "3.00", "2.00", "33.3"),  # rounded
+        ('{"regular": 3.00, "promo": 1.00}', "3.00", "1.00", "66.7"),  # half up
+        ('{"regular": 4.99, "promo": 0}', "4.99", None, None),  # 0: no promo
+        ('{"regular": 4.99}', "4.99", None, None),
+        ('{"regular": 4.99, "promo": 4.99}', "4.99", None, None),  # not lower
+        ('{"regular": 4.99, "promo": 5.49}', "4.99", None, None),  # higher
+        ("", None, None, None),  # no price at this store
+    ],
+)
+def test_deal_prices_and_pct_off(
+    price: str, regular: str | None, promo: str | None, pct_off: str | None
+) -> None:
+    deal = _deal(price)
+
+    def dec(value: str | None) -> Decimal | None:
+        return Decimal(value) if value is not None else None
+
+    assert (deal.regular, deal.promo, deal.pct_off) == (
+        dec(regular),
+        dec(promo),
+        dec(pct_off),
+    )
+    assert deal.on_sale is (pct_off is not None)
+    assert all(
+        isinstance(v, Decimal)
+        for v in (deal.regular, deal.promo, deal.pct_off)
+        if v is not None
+    )

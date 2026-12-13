@@ -13,7 +13,7 @@ import respx
 from pydantic import ValidationError
 
 import kroger_agent.client
-from kroger_agent.client import BASE, KrogerClient, format_price
+from kroger_agent.client import BASE, MAX_PAGES, PAGE_SIZE, KrogerClient, format_price
 from kroger_agent.models import Price
 
 TOKEN_URL = f"{BASE}/connect/oauth2/token"
@@ -122,11 +122,17 @@ def test_search_parses_products_and_prices(
         json={
             "data": [
                 {
+                    "productId": "1",
                     "description": "Whole Milk",
                     "items": [{"price": {"regular": 4.99, "promo": 3.99}}],
                 },
-                {"description": "Oat Milk", "items": [{"itemId": "1"}]},
                 {
+                    "productId": "2",
+                    "description": "Oat Milk",
+                    "items": [{"itemId": "1"}],
+                },
+                {
+                    "productId": "3",
                     "description": "2% Milk",
                     "items": [{}, {"price": {"regular": 3.19, "promo": 0}}],
                 },
@@ -266,3 +272,168 @@ def test_context_manager_closes_the_http_client(clock: FakeClock) -> None:
         assert not client._http.is_closed
 
     assert client._http.is_closed
+
+
+# --- search_all ---------------------------------------------------------------
+
+
+def _product(
+    pid: str, regular: float | None = 2.0, promo: float | None = None
+) -> dict[str, object]:
+    price: dict[str, float] = {}
+    if regular is not None:
+        price["regular"] = regular
+    if promo is not None:
+        price["promo"] = promo
+    return {
+        "productId": pid,
+        "description": f"Product {pid}",
+        "items": [{"price": price}] if price else [],
+    }
+
+
+def _page(
+    pids: range | list[str], start: int, total: int | None = None
+) -> httpx.Response:
+    meta = (
+        {"pagination": {"start": start, "limit": PAGE_SIZE, "total": total}}
+        if total is not None
+        else {}
+    )
+    return httpx.Response(
+        200, json={"data": [_product(str(p)) for p in pids], "meta": meta}
+    )
+
+
+def _starts(route: respx.Route) -> list[int]:
+    return [int(c.request.url.params["filter.start"]) for c in route.calls]
+
+
+def test_search_all_follows_pages_until_a_short_one(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    route.side_effect = [
+        _page(range(0, 50), 0, total=1000),
+        _page(range(50, 100), 50, total=1000),
+        _page(range(100, 120), 100, total=1000),  # short: the last page
+    ]
+
+    deals = kroger.search_all("milk", "70300022")
+
+    assert len(deals) == 120
+    assert _starts(route) == [0, 50, 100]
+    request = route.calls.last.request
+    assert request.url.params["filter.term"] == "milk"
+    assert request.url.params["filter.locationId"] == "70300022"
+    assert request.url.params["filter.limit"] == str(PAGE_SIZE)
+
+
+def test_search_all_stops_when_total_is_reached(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    route.side_effect = [_page(range(0, 50), 0, total=50)]  # full page, but all
+
+    assert len(kroger.search_all("milk", "70300022")) == 50
+    assert _starts(route) == [0]
+
+
+def test_search_all_without_pagination_meta_stops_on_an_empty_page(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    route.side_effect = [_page(range(0, 50), 0), _page([], 50)]  # meta is {}
+
+    assert len(kroger.search_all("milk", "70300022")) == 50
+    assert _starts(route) == [0, 50]
+
+
+def test_search_all_no_results(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products").respond(
+        json={"data": [], "meta": {"pagination": {"start": 0, "limit": 50, "total": 0}}}
+    )
+
+    assert kroger.search_all("durian jam", "70300022") == ()
+    assert route.call_count == 1
+
+
+def test_search_all_stops_at_the_page_cap_and_warns(
+    respx_mock: respx.MockRouter,
+    kroger: KrogerClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    route.side_effect = [
+        _page(range(s, s + PAGE_SIZE), s, total=1000)
+        for s in range(0, MAX_PAGES * PAGE_SIZE, PAGE_SIZE)
+    ]
+
+    deals = kroger.search_all("milk", "70300022")
+
+    assert len(deals) == MAX_PAGES * PAGE_SIZE
+    assert _starts(route) == [0, 50, 100, 150, 200]
+    assert max(_starts(route)) <= 250  # Kroger answers 400 above 250
+    assert "page cap" in caplog.text
+
+
+def test_search_all_keeps_a_product_seen_on_two_pages_once(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    route.side_effect = [
+        _page(range(0, 50), 0, total=60),
+        _page([str(p) for p in range(49, 59)], 50, total=60),  # "49" again
+    ]
+
+    deals = kroger.search_all("milk", "70300022")
+
+    ids = [d.product_id for d in deals]
+    assert len(ids) == len(set(ids)) == 59
+
+
+def test_search_all_sorts_sales_by_pct_off_then_priced_then_unpriced(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    respx_mock.get(f"{BASE}/products").respond(
+        json={
+            "data": [
+                _product("none", regular=None),  # no price at this store
+                _product("full", regular=3.0),
+                _product("zero", regular=3.0, promo=0),  # 0: no promotion
+                _product("ten", regular=10.0, promo=9.0),
+                _product("half", regular=4.0, promo=2.0),
+                _product("b-ten", regular=5.0, promo=4.5),  # ties "ten"
+            ],
+            "meta": {},
+        }
+    )
+
+    deals = kroger.search_all("milk", "70300022")
+
+    assert [d.product_id for d in deals] == [
+        "half",
+        "b-ten",
+        "ten",
+        "full",
+        "zero",
+        "none",
+    ]
+    assert [d.pct_off for d in deals] == [
+        Decimal("50.0"),
+        Decimal("10.0"),
+        Decimal("10.0"),
+        None,
+        None,
+        None,
+    ]
+    assert deals[-1].regular is None
