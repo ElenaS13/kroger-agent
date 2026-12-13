@@ -67,9 +67,18 @@ Credentials come from environment variables. Entry points (currently only the `_
   - `get_token() -> Token`: OAuth2 **client-credentials** grant with scope `product.compact`. This only allows public product and location data. Cart or user endpoints would need the authorization-code flow and other scopes.
   - `find_store(zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
   - `search(term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
+  - `search_all(term, location_id) -> tuple[Deal, ...]`: every match, best deal first. No LLM.
+    - Pages through `/products` with `filter.limit=PAGE_SIZE` (50, Kroger's max) and a **0-based** `filter.start`. A live call showed this, though the docs say 1..250. `start` above 250 gets a 400.
+    - Stops on a short page, when `meta.pagination.total` is reached, or at `MAX_PAGES` (5, so 250 products). Hitting the cap logs a warning.
+    - Term search is fuzzy and its order can shift between pages, so a product seen twice is kept once, by `product_id`.
+    - `_best_first` sorts: on sale by `pct_off` (highest first), then other priced, then unpriced. Ties sort by description.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
-  - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper.
+  - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper. `ProductsResponse.meta.pagination` is optional, because Kroger's doc examples show `"meta": {}`. Only `total` is modeled, so odd `start`/`limit` values can't fail a search.
+  - `Product.product_id` is required, because removing duplicates depends on it. A product without it fails validation, in `search()` too.
+  - `Deal` is a frozen plain `BaseModel` that `search_all` builds with `Deal.from_product`; it is not parsed from the API, so it has no camelCase aliases. Its `regular`, `promo` and `pct_off` fields are `Decimal | None`.
+    - A promo that is 0 or not below the regular price means not on sale, so `promo` and `pct_off` are `None`.
+    - `pct_off` is rounded half-up to 0.1. With no price at the store, all three are `None`. `on_sale` is `pct_off is not None`.
   - Prices live on `Product.items[].price` (`regular`, `promo`), stored as `Decimal`. `regular` must be > 0 and `promo` >= 0; Kroger's promo `0` ("no promotion") is turned into `None`. `items` is a tuple. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
 - Token caching: `KrogerClient` reuses its token until `expires_in - min(60, expires_in // 2)` seconds after it was requested. The margin is capped at half so short-lived tokens aren't refreshed on every call.
   - Times use an injectable monotonic `clock` (default `time.monotonic`). Expiry is relative to Kroger's `expires_in`, so clock skew with Kroger doesn't matter.
