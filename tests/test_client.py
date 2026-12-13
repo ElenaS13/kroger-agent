@@ -2,6 +2,7 @@
 
 import base64
 import importlib
+from collections.abc import Iterator
 from decimal import Decimal
 from urllib.parse import parse_qs
 
@@ -9,23 +10,52 @@ import dotenv
 import httpx
 import pytest
 import respx
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 
 import kroger_agent.client
-from kroger_agent.client import BASE, find_store, format_price, get_token, search
-from kroger_agent.models import Price, Token
+from kroger_agent.client import BASE, KrogerClient, format_price
+from kroger_agent.models import Price
 
-TOKEN = Token(access_token=SecretStr("test-token"))
+TOKEN_URL = f"{BASE}/connect/oauth2/token"
+TOKEN_REPLY = {"access_token": "test-token", "token_type": "bearer", "expires_in": 1800}
 
 
-def test_get_token_uses_client_credentials(respx_mock: respx.MockRouter) -> None:
-    route = respx_mock.post(f"{BASE}/connect/oauth2/token").respond(
-        json={"access_token": "abc", "token_type": "bearer", "expires_in": 1800}
+class FakeClock:
+    """Monotonic clock the tests move by hand, so expiry needs no waiting."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def kroger(clock: FakeClock) -> Iterator[KrogerClient]:
+    with KrogerClient(clock=clock) as client:
+        yield client
+
+
+def _mock_token(router: respx.MockRouter, expires_in: int = 1800) -> respx.Route:
+    return router.post(TOKEN_URL).respond(
+        json={**TOKEN_REPLY, "expires_in": expires_in}
     )
 
-    token = get_token()
 
-    assert token.access_token.get_secret_value() == "abc"
+def test_get_token_uses_client_credentials(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    route = _mock_token(respx_mock)
+
+    token = kroger.get_token()
+
+    assert token.access_token.get_secret_value() == "test-token"
+    assert token.expires_in == 1800
     request = route.calls.last.request
     expected = base64.b64encode(b"test-id:test-secret").decode()
     assert request.headers["Authorization"] == f"Basic {expected}"
@@ -35,21 +65,24 @@ def test_get_token_uses_client_credentials(respx_mock: respx.MockRouter) -> None
     }
 
 
-def test_get_token_raises_on_http_error(respx_mock: respx.MockRouter) -> None:
-    respx_mock.post(f"{BASE}/connect/oauth2/token").respond(
-        401, json={"error": "invalid_client"}
-    )
+def test_get_token_raises_on_http_error(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    respx_mock.post(TOKEN_URL).respond(401, json={"error": "invalid_client"})
 
     with pytest.raises(httpx.HTTPStatusError):
-        get_token()
+        kroger.get_token()
 
 
-def test_find_store_returns_nearest_location(respx_mock: respx.MockRouter) -> None:
+def test_find_store_returns_nearest_location(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
     route = respx_mock.get(f"{BASE}/locations").respond(
         json={"data": [{"locationId": "70300022", "name": "Ralphs", "chain": "X"}]}
     )
 
-    store = find_store(TOKEN, "90024")
+    store = kroger.find_store("90024")
 
     assert store.location_id == "70300022"
     assert store.name == "Ralphs"
@@ -59,23 +92,32 @@ def test_find_store_returns_nearest_location(respx_mock: respx.MockRouter) -> No
     assert request.url.params["filter.limit"] == "1"
 
 
-def test_find_store_raises_when_no_store(respx_mock: respx.MockRouter) -> None:
+def test_find_store_raises_when_no_store(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
     respx_mock.get(f"{BASE}/locations").respond(json={"data": []})
 
     with pytest.raises(LookupError, match="90024"):
-        find_store(TOKEN, "90024")
+        kroger.find_store("90024")
 
 
-def test_find_store_rejects_malformed_response(respx_mock: respx.MockRouter) -> None:
+def test_find_store_rejects_malformed_response(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
     respx_mock.get(f"{BASE}/locations").respond(
         json={"data": [{"locationId": "70300022"}]}  # "name" is missing
     )
 
     with pytest.raises(ValidationError):
-        find_store(TOKEN, "90024")
+        kroger.find_store("90024")
 
 
-def test_search_parses_products_and_prices(respx_mock: respx.MockRouter) -> None:
+def test_search_parses_products_and_prices(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
     route = respx_mock.get(f"{BASE}/products").respond(
         json={
             "data": [
@@ -92,7 +134,7 @@ def test_search_parses_products_and_prices(respx_mock: respx.MockRouter) -> None
         }
     )
 
-    products = search(TOKEN, "milk", "70300022")
+    products = kroger.search("milk", "70300022")
 
     assert [p.description for p in products] == ["Whole Milk", "Oat Milk", "2% Milk"]
     on_promo, no_price, second_item = (p.price for p in products)
@@ -139,3 +181,88 @@ def test_importing_client_does_not_load_dotenv(monkeypatch: pytest.MonkeyPatch) 
     importlib.reload(kroger_agent.client)  # restore the real load_dotenv binding
 
     assert calls == []
+
+
+# --- token caching ------------------------------------------------------------
+
+LOCATIONS_REPLY = {"data": [{"locationId": "70300022", "name": "Ralphs"}]}
+
+
+def test_token_is_reused_until_shortly_before_expiry(
+    respx_mock: respx.MockRouter, kroger: KrogerClient, clock: FakeClock
+) -> None:
+    token_route = _mock_token(respx_mock, expires_in=1800)  # margin: 60s
+
+    kroger.get_token()
+    clock.now += 1739.9
+    kroger.get_token()
+    assert token_route.call_count == 1
+
+    clock.now += 0.1  # 1740s after the first token: within the 60s margin
+    kroger.get_token()
+    assert token_route.call_count == 2
+
+
+def test_margin_is_capped_at_half_of_a_short_expires_in(
+    respx_mock: respx.MockRouter, kroger: KrogerClient, clock: FakeClock
+) -> None:
+    token_route = _mock_token(respx_mock, expires_in=10)  # margin: min(60, 5) = 5s
+
+    kroger.get_token()
+    clock.now += 4.9
+    kroger.get_token()
+    assert token_route.call_count == 1
+
+    clock.now += 0.1
+    kroger.get_token()
+    assert token_route.call_count == 2
+
+
+def test_calls_share_one_token(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    token_route = _mock_token(respx_mock)
+    respx_mock.get(f"{BASE}/locations").respond(json=LOCATIONS_REPLY)
+    respx_mock.get(f"{BASE}/products").respond(json={"data": []})
+
+    store = kroger.find_store("90024")
+    kroger.search("milk", store.location_id)
+
+    assert token_route.call_count == 1
+
+
+def test_401_gets_a_new_token_and_retries_once(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    token_route = _mock_token(respx_mock)
+    locations = respx_mock.get(f"{BASE}/locations")
+    locations.side_effect = [
+        httpx.Response(401),
+        httpx.Response(200, json=LOCATIONS_REPLY),
+    ]
+
+    store = kroger.find_store("90024")
+
+    assert store.name == "Ralphs"
+    assert token_route.call_count == 2
+    assert locations.call_count == 2
+
+
+def test_second_401_raises_instead_of_looping(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    token_route = _mock_token(respx_mock)
+    locations = respx_mock.get(f"{BASE}/locations").respond(401)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        kroger.find_store("90024")
+
+    assert token_route.call_count == 2
+    assert locations.call_count == 2
+
+
+def test_context_manager_closes_the_http_client(clock: FakeClock) -> None:
+    with KrogerClient(clock=clock) as client:
+        assert not client._http.is_closed
+
+    assert client._http.is_closed

@@ -26,6 +26,13 @@ uv run pytest                            # single test: uv run pytest tests/test
 - Never read, print or commit `.env` or any other secrets.
 - Before making a change, explain what it is and why.
 
+## Communication
+
+- Be concise. Lead with the answer; bullets over paragraphs.
+- No recaps of what you just did unless asked.
+- Explain *why* only for non-obvious decisions, in one line.
+- Show diffs, not full files.
+
 ## Review checklist
 
 Apply this to every change:
@@ -56,15 +63,18 @@ Credentials come from environment variables. Entry points (currently only the `_
 
 ## Architecture
 
-- `src/kroger_agent/client.py` holds plain functions using synchronous `httpx`. Each one calls `raise_for_status()` and then parses the reply with `Model.model_validate_json(r.content)`:
+- `src/kroger_agent/client.py` holds `KrogerClient`, a context manager around one synchronous `httpx.Client` (`with KrogerClient() as kroger:`; the connection closes on exit). Each method calls `raise_for_status()` and then parses the reply with `Model.model_validate_json(r.content)`:
   - `get_token() -> Token`: OAuth2 **client-credentials** grant with scope `product.compact`. This only allows public product and location data. Cart or user endpoints would need the authorization-code flow and other scopes.
-  - `find_store(token, zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
-  - `search(token, term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
+  - `find_store(zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
+  - `search(term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
   - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper.
   - Prices live on `Product.items[].price` (`regular`, `promo`), stored as `Decimal`. `regular` must be > 0 and `promo` >= 0; Kroger's promo `0` ("no promotion") is turned into `None`. `items` is a tuple. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
-- Tokens are not cached or refreshed. Every `get_token()` call requests a new one.
+- Token caching: `KrogerClient` reuses its token until `expires_in - min(60, expires_in // 2)` seconds after it was requested. The margin is capped at half so short-lived tokens aren't refreshed on every call.
+  - Times use an injectable monotonic `clock` (default `time.monotonic`). Expiry is relative to Kroger's `expires_in`, so clock skew with Kroger doesn't matter.
+  - On a 401, `_get` drops the cached token, gets a new one and retries **once**. A second 401 raises.
+  - Tests pass a `FakeClock` and move `clock.now` instead of waiting.
 - Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. An autouse fixture in `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` for every test with `monkeypatch`. Because nothing loads `.env` on import, the real values never reach the tests.
 - `.pre-commit-config.yaml` pins remote hooks to full commit SHAs, with the version in a `# frozen:` comment. `tests/test_precommit_config.py` fails if a `rev:` is a tag. Update with `uv run pre-commit autoupdate --freeze`, then check the result: it picks the newest tag reachable from each repo's default branch, which can be older than the newest release.
 - `scripts/` holds repo tooling that isn't part of the `kroger_agent` package. pytest finds it through `pythonpath = ["scripts"]` in `pyproject.toml`, and mypy checks it. Tests for `release_update.py` mock GitHub with respx. They replace the Anthropic client with a fake object, because the SDK sends through `httpx2`, which respx doesn't intercept.
