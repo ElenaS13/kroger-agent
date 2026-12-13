@@ -41,7 +41,9 @@ def test_product_items_default_to_empty_tuple() -> None:
 
 
 def test_token_is_hidden_in_repr_and_errors() -> None:
-    token = Token.model_validate_json(b'{"access_token": "fake-token-value"}')
+    token = Token.model_validate_json(
+        b'{"access_token": "fake-token-value", "expires_in": 1800}'
+    )
 
     assert token.access_token.get_secret_value() == "fake-token-value"
     assert "fake-token-value" not in repr(token)
@@ -63,3 +65,10 @@ def test_token_is_hidden_in_repr_and_errors() -> None:
 def test_price_rejects_zero_or_negative_amounts(payload: bytes) -> None:
     with pytest.raises(ValidationError):
         Price.model_validate_json(payload)
+
+
+@pytest.mark.parametrize("expires_in", [0, -1])
+def test_token_rejects_non_positive_expires_in(expires_in: int) -> None:
+    payload = f'{{"access_token": "fake-token-value", "expires_in": {expires_in}}}'
+    with pytest.raises(ValidationError):
+        Token.model_validate_json(payload)

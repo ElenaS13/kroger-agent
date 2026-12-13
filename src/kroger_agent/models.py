@@ -22,6 +22,7 @@ class Token(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     access_token: SecretStr
+    expires_in: int = Field(gt=0)  # seconds the token stays valid
 
 
 class Location(KrogerModel):
