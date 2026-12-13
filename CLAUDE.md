@@ -26,6 +26,13 @@ uv run pytest                            # single test: uv run pytest tests/test
 - Never read, print or commit `.env` or any other secrets.
 - Before making a change, explain what it is and why.
 
+## Communication
+
+- Be concise. Lead with the answer; bullets over paragraphs.
+- No recaps of what you just did unless asked.
+- Explain *why* only for non-obvious decisions, in one line.
+- Show diffs, not full files.
+
 ## Review checklist
 
 Apply this to every change:
