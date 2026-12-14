@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 from dotenv import load_dotenv
 
+from kroger_agent import trace
 from kroger_agent.service import UserError, ask
 
 
@@ -22,7 +23,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     load_dotenv()  # here, not on import, so importing never reads .env
     try:
-        result = ask(question, zip_code)
+        result = ask(question, zip_code, trace_dir=trace.trace_dir())
     except UserError as e:
         print(f"kroger-agent: {e}", file=sys.stderr)
         return 1

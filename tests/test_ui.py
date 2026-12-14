@@ -124,7 +124,7 @@ def asks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """Stub service.ask (the page imports it on every run) and .env loading."""
     recorded: list[tuple[str, str]] = []
 
-    def fake_ask(question: str, zip_code: str) -> AgentResult:
+    def fake_ask(question: str, zip_code: str, **_: object) -> AgentResult:
         recorded.append((question, zip_code))
         return AgentResult(
             answer="Coffee 12oz is $6.00, 25% off.",
@@ -137,7 +137,7 @@ def asks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 
 
 def _fail_with(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    def failing(question: str, zip_code: str) -> AgentResult:
+    def failing(question: str, zip_code: str, **_: object) -> AgentResult:
         raise error
 
     monkeypatch.setattr(service, "ask", failing)
@@ -237,7 +237,7 @@ def test_main_serves_this_file_with_the_error_backstop(
 def test_page_shows_injected_image_as_text(
     asks: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fake_ask(question: str, zip_code: str) -> AgentResult:
+    def fake_ask(question: str, zip_code: str, **_: object) -> AgentResult:
         return AgentResult(answer="Sale! ![](https://evil.test/?q=x)", deals=())
 
     monkeypatch.setattr(service, "ask", fake_ask)

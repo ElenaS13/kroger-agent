@@ -7,8 +7,17 @@ credentials exported in the shell are overridden here.
 
 import pytest
 
+from kroger_agent import trace
+
 
 @pytest.fixture(autouse=True)
 def fake_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KROGER_CLIENT_ID", "test-id")
     monkeypatch.setenv("KROGER_CLIENT_SECRET", "test-secret")
+
+
+@pytest.fixture(autouse=True)
+def no_traces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tracing is off in tests; a test turns it on by setting trace.ENABLED."""
+    monkeypatch.setattr(trace, "ENABLED", False)
+    monkeypatch.delenv(trace.TRACE_DIR_ENV, raising=False)
