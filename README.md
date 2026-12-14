@@ -7,12 +7,12 @@ A grocery deals agent: ask in plain language, and it searches Kroger, finds what
 ## Design: two layers
 
 ```
-you ──▶ agent (Claude) ──▶ search_all ──▶ KrogerClient ──▶ Kroger API
-         plans + explains    deterministic   HTTP, auth, parsing
+you ──▶ run_agent (Claude) ──▶ search_deals ──▶ KrogerClient.search_all ──▶ Kroger API
+         picks terms, explains   tool wrapper     deterministic: pages, ranks
 ```
 
-1. **Tool (deterministic).** `search_all(terms, zip_code)` finds the nearest store, searches each term and returns typed `Product`s with `Decimal` prices and promo prices. It has no LLM, so the same input always gives the same output, and every case is tested against mocked HTTP.
-2. **Agent.** Claude turns your request into search terms, calls the tool, then ranks the results and explains the best value. It never invents prices: every number it shows comes from the tool.
+1. **Search (deterministic).** `KrogerClient.search_all(term, location_id)` pages through every match for one term at one store (up to 250 products) and returns a `DealSearch`: `Deal`s ranked biggest discount first, with `Decimal` prices and percent off, plus Kroger's `total` and a `capped` flag. It has no LLM, so the same input always gives the same output, and every case is tested against mocked HTTP.
+2. **Agent.** `run_agent(question, zip_code, ...)` finds your nearest store once with `find_store`, then runs a tool-use loop on Claude with one tool, `search_deals(term)`, which wraps `search_all` for that store. Claude picks the search terms and explains the results; it can't choose a different store. It never invents prices: every price it shows comes from a `search_deals` result. The `kroger-agent` command runs this loop and prints the answer.
 
 Why it's split this way: [ADR 0003](docs/adr/0003-two-layer-design.md).
 
