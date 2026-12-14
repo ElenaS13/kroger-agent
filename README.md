@@ -2,7 +2,7 @@
 
 A grocery deals agent: ask in plain language, and it searches Kroger, finds what's on sale, and explains the best value.
 
-> **Status:** early. The Kroger API client works. The `search_all` tool and the agent are next (see [Roadmap](#roadmap)).
+> **Status:** early. The agent answers deal questions from the command line (see [Quickstart](#quickstart)). Unit-price comparison and cart support are next (see [Roadmap](#roadmap)).
 
 ## Design: two layers
 
@@ -19,18 +19,24 @@ Why it's split this way: [ADR 0003](docs/adr/0003-two-layer-design.md).
 ## Quickstart
 
 1. Create an app at [developer.kroger.com](https://developer.kroger.com) and copy its client ID and secret. The client uses the client-credentials grant with scope `product.compact` (public product and store data only).
-2. Copy the example env file and fill in your credentials:
+2. Create an API key at [console.anthropic.com](https://console.anthropic.com). Only the `kroger-agent` command needs it; the Kroger client and smoke test don't.
+3. Copy the example env file and fill in `KROGER_CLIENT_ID`, `KROGER_CLIENT_SECRET` and `ANTHROPIC_API_KEY`:
 
    ```bash
    cp .env.example .env
    ```
 
    `.env` is gitignored, so your credentials stay out of the repo.
-3. Install and run the smoke test (token → nearest store → product search):
+4. Install and run the smoke test (token → nearest store → product search):
 
    ```bash
    uv sync
    uv run -m kroger_agent.client
+   ```
+5. Ask a question. Use your ZIP code, because prices are per store:
+
+   ```bash
+   uv run kroger-agent "what coffee is on sale?" --zip 45202
    ```
 
 ## Usage
@@ -62,9 +68,9 @@ Tests mock all HTTP with `respx` and never call the real Kroger API. Coding stan
 ## Roadmap
 
 - [x] Kroger client with token caching and typed, validated responses
-- [ ] `search_all` tool: several terms, one store, sale prices flagged
-- [ ] Agent loop on Claude that calls `search_all`
-- [ ] CLI: connect `uv run kroger-agent` to the agent
+- [x] `search_all` tool: every match at one store, biggest discounts first
+- [x] Agent loop on Claude that calls `search_all`
+- [x] CLI: connect `uv run kroger-agent` to the agent
 - [ ] Unit-price comparison (price per ounce, per count)
 - [ ] Cart support (needs the authorization-code OAuth flow and more scopes)
 
