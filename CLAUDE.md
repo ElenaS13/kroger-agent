@@ -12,6 +12,7 @@ Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wra
 uv sync                                  # install deps + dev group (mypy, pytest, ruff)
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent "cheapest eggs?" --zip 90024   # ask Claude; calls the real Kroger and Anthropic APIs
+uv run --extra ui kroger-agent-ui                 # local Streamlit UI; same real API calls per click
 uv run ruff check . && uv run ruff format .
 uv run mypy --strict src tests scripts
 uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
@@ -110,4 +111,11 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
   - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it raises `UserError(NO_CREDENTIALS)`, because the SDK would raise a bare `TypeError` on the first request.
   - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` become a `UserError` whose text is one safe line. For API errors, `describe` gives only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.
 - `src/kroger_agent/__init__.py:main` is the `kroger-agent` console script: `QUESTION --zip ZIP`, prints the answer. On `UserError` it prints the message to stderr and exits 1. `anthropic` is a runtime dependency for this.
+- `src/kroger_agent/ui.py` is the local Streamlit UI, and `kroger-agent-ui` (`ui:main`) serves it with `st.App(...).run()`. It holds no agent, Kroger or prompt logic: it calls `service.ask` and draws `AgentResult`.
+  - Streamlit is in the `ui` extra for users and in the `dev` group, so `uv sync`, CI's mypy and pytest, and pip-audit cover it. The floor `>=1.58` is the first release whose `st.App` takes `on_script_error` (`st.App` itself arrived in 1.57).
+  - `streamlit` is imported inside functions, so `main()` can print an install hint and the pure helpers work without it. Streamlit runs the file as `__main__`, and `page()` runs under that guard.
+  - One click = one run: the Ask button's `on_click` callback validates input and sets `running`, and callbacks run before the rerun, so the button and both inputs are already disabled while `ask` runs. Inputs are disabled too, because editing one mid-run would rerun the script and repeat the call.
+  - `UserError` shows its one line. Any other `Exception` is logged with its traceback to the terminal, and the page shows `UNEXPECTED`. Streamlit's rerun/stop signals are `BaseException`, so they pass through. `on_script_error` is the backstop and hides Streamlit's traceback.
+  - Text from the catalog goes through `escape_markdown` (no links or emphasis), and every `$` is escaped, because Streamlit Markdown reads `$...$` as math.
+  - Tests use `AppTest.from_file` (no browser) and stub `service.ask` and `dotenv.load_dotenv`. The page imports both by name on every run, so patching the module attributes works.
 - Tests for `agent.py` and `main` replace the Anthropic client with a fake object (the SDK's `httpx2` isn't intercepted by respx) and stub `KrogerClient`.

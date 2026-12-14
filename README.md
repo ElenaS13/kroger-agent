@@ -38,6 +38,13 @@ Why it's split this way: [ADR 0003](docs/adr/0003-two-layer-design.md).
    ```bash
    uv run kroger-agent "what coffee is on sale?" --zip 45202
    ```
+6. Or use the local web UI. Streamlit is an optional extra, so the CLI install stays light:
+
+   ```bash
+   uv run --extra ui kroger-agent-ui
+   ```
+
+   It opens on http://localhost:8501. Each click on **Ask** runs the agent once, and the button stays disabled until the answer comes back.
 
 ## Usage
 
