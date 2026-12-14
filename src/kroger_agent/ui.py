@@ -39,6 +39,14 @@ _ZIP = re.compile(r"[0-9]{5}")  # not \d, which also matches non-ASCII digits
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|~<>$])")
 # Links and images need [...]; autolinks need <...>; $...$ is math.
 _ANSWER_SPECIAL = re.compile(r"([\\\[\]<>$])")
+# Streamlit's Markdown (GFM) turns bare URLs, www. hosts and email addresses
+# into links, and backslash escapes don't stop it (checked in a browser).
+# Code spans are never linked, so these go in one, unescaped.
+_BARE_LINK = re.compile(
+    # scheme://… or www.…, leaving closing punctuation out of the span
+    r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|www\.)[^\s<>`]*[^\s<>`.,;:!?'\")\]]"
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # email address
+)
 
 
 class DealCard(BaseModel):
@@ -77,9 +85,21 @@ def validate_zip(raw: str) -> str | None:
     return zip_code if _ZIP.fullmatch(zip_code) else None
 
 
+def _links_as_code(text: str, special: re.Pattern[str]) -> str:
+    """Escape `special` characters, but put bare URLs and emails in code spans."""
+    parts: list[str] = []
+    end = 0
+    for match in _BARE_LINK.finditer(text):
+        parts.append(special.sub(r"\\\1", text[end : match.start()]))
+        parts.append(f"`{match.group()}`")  # the pattern stops at backticks
+        end = match.end()
+    parts.append(special.sub(r"\\\1", text[end:]))
+    return "".join(parts)
+
+
 def escape_markdown(text: str) -> str:
     """Show catalog text literally: no links, emphasis or $...$ math."""
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+    return _links_as_code(text, _MARKDOWN_SPECIAL)
 
 
 def answer_markdown(answer: str) -> str:
@@ -87,7 +107,7 @@ def answer_markdown(answer: str) -> str:
     images or math. Catalog text Claude read could steer it into writing a
     link, or an image the browser would fetch.
     """
-    return _ANSWER_SPECIAL.sub(r"\\\1", answer)
+    return _links_as_code(answer, _ANSWER_SPECIAL)
 
 
 def _start() -> None:

@@ -72,7 +72,12 @@ def test_card_without_price() -> None:
 
 def test_escape_markdown_neutralizes_links_emphasis_and_math() -> None:
     escaped = ui.escape_markdown("[deal](http://x.test) *50%* $1 and $2")
-    assert escaped == r"\[deal\]\(http://x\.test\) \*50%\* \$1 and \$2"
+    assert escaped == r"\[deal\]\(`http://x.test`\) \*50%\* \$1 and \$2"
+
+
+def test_escape_markdown_puts_bare_links_in_code() -> None:
+    escaped = ui.escape_markdown("Beans www.evil.test bob@evil.test")
+    assert escaped == "Beans `www.evil.test` `bob@evil.test`"
 
 
 def test_answer_keeps_lists_and_bold_but_not_links_images_or_math() -> None:
@@ -81,14 +86,36 @@ def test_answer_keeps_lists_and_bold_but_not_links_images_or_math() -> None:
         " [deal](https://evil.test) <https://evil.test> [ref][1]"
     )
     assert ui.answer_markdown(answer) == (
-        r"- **Coffee**: \$6.00 !\[\](https://evil.test/?q=x)"
-        r" \[deal\](https://evil.test) \<https://evil.test\> \[ref\]\[1\]"
+        r"- **Coffee**: \$6.00 !\[\](`https://evil.test/?q=x`)"
+        r" \[deal\](`https://evil.test`) \<`https://evil.test`\> \[ref\]\[1\]"
     )
+
+
+# GFM links these on its own, and a backslash escape doesn't stop it (checked
+# in Chrome), so each goes in a code span with closing punctuation outside.
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("see https://evil.test/?q=x now", "see `https://evil.test/?q=x` now"),
+        ("see www.evil.test/x, then", "see `www.evil.test/x`, then"),
+        ("mail bob@evil.test.", "mail `bob@evil.test`."),
+        ("mailto:bob@evil.test", "mailto:`bob@evil.test`"),
+        ("ftp://evil.test/$5 and $6", r"`ftp://evil.test/$5` and \$6"),
+        ("(https://evil.test)", "(`https://evil.test`)"),
+    ],
+)
+def test_answer_puts_bare_links_in_code(answer: str, expected: str) -> None:
+    assert ui.answer_markdown(answer) == expected
+
+
+def test_answer_without_links_is_only_escaped() -> None:
+    answer = "- **Tea**: $3.50, see the store."
+    assert ui.answer_markdown(answer) == r"- **Tea**: \$3.50, see the store."
 
 
 def test_answer_backslash_cannot_undo_the_escaping() -> None:
     assert ui.answer_markdown(r"\[x](https://evil.test)") == (
-        r"\\\[x\](https://evil.test)"
+        r"\\\[x\](`https://evil.test`)"
     )
 
 
@@ -215,4 +242,4 @@ def test_page_shows_injected_image_as_text(
 
     monkeypatch.setattr(service, "ask", fake_ask)
     at = _ask("coffee?", "45202")
-    assert r"Sale! !\[\](https://evil.test/?q=x)" in [m.value for m in at.markdown]
+    assert r"Sale! !\[\](`https://evil.test/?q=x`)" in [m.value for m in at.markdown]
