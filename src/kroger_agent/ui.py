@@ -37,6 +37,8 @@ SERVER_CONFIG = {
 
 _ZIP = re.compile(r"[0-9]{5}")  # not \d, which also matches non-ASCII digits
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|~<>$])")
+# Links and images need [...]; autolinks need <...>; $...$ is math.
+_ANSWER_SPECIAL = re.compile(r"([\\\[\]<>$])")
 
 
 class DealCard(BaseModel):
@@ -78,6 +80,14 @@ def validate_zip(raw: str) -> str | None:
 def escape_markdown(text: str) -> str:
     """Show catalog text literally: no links, emphasis or $...$ math."""
     return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+
+
+def answer_markdown(answer: str) -> str:
+    """Claude's answer as Markdown, keeping lists and bold but no links,
+    images or math. Catalog text Claude read could steer it into writing a
+    link, or an image the browser would fetch.
+    """
+    return _ANSWER_SPECIAL.sub(r"\\\1", answer)
 
 
 def _start() -> None:
@@ -126,7 +136,7 @@ def _show(result: AgentResult) -> None:
     import streamlit as st
 
     st.subheader("Answer")
-    st.markdown(result.answer.replace("$", r"\$"))
+    st.markdown(answer_markdown(result.answer))
     st.subheader("Deals found")
     if not result.deals:
         st.caption("No products came back from the store search.")

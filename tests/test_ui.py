@@ -75,6 +75,23 @@ def test_escape_markdown_neutralizes_links_emphasis_and_math() -> None:
     assert escaped == r"\[deal\]\(http://x\.test\) \*50%\* \$1 and \$2"
 
 
+def test_answer_keeps_lists_and_bold_but_not_links_images_or_math() -> None:
+    answer = (
+        "- **Coffee**: $6.00 ![](https://evil.test/?q=x)"
+        " [deal](https://evil.test) <https://evil.test> [ref][1]"
+    )
+    assert ui.answer_markdown(answer) == (
+        r"- **Coffee**: \$6.00 !\[\](https://evil.test/?q=x)"
+        r" \[deal\](https://evil.test) \<https://evil.test\> \[ref\]\[1\]"
+    )
+
+
+def test_answer_backslash_cannot_undo_the_escaping() -> None:
+    assert ui.answer_markdown(r"\[x](https://evil.test)") == (
+        r"\\\[x\](https://evil.test)"
+    )
+
+
 @pytest.fixture
 def asks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """Stub service.ask (the page imports it on every run) and .env loading."""
@@ -188,3 +205,14 @@ def test_main_serves_this_file_with_the_error_backstop(
     assert call["script_path"] == Path(ui.__file__)
     assert call["on_script_error"] is ui._on_script_error
     assert call["config"]["server.address"] == "localhost"  # not the network
+
+
+def test_page_shows_injected_image_as_text(
+    asks: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_ask(question: str, zip_code: str) -> AgentResult:
+        return AgentResult(answer="Sale! ![](https://evil.test/?q=x)", deals=())
+
+    monkeypatch.setattr(service, "ask", fake_ask)
+    at = _ask("coffee?", "45202")
+    assert r"Sale! !\[\](https://evil.test/?q=x)" in [m.value for m in at.markdown]
