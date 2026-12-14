@@ -5,7 +5,14 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from kroger_agent.models import Deal, Price, Product, ProductsResponse, Token
+from kroger_agent.models import (
+    Deal,
+    DealSearch,
+    Price,
+    Product,
+    ProductsResponse,
+    Token,
+)
 
 
 @pytest.mark.parametrize(
@@ -146,3 +153,14 @@ def test_deal_prices_and_pct_off(
         for v in (deal.regular, deal.promo, deal.pct_off)
         if v is not None
     )
+
+
+@pytest.mark.parametrize(
+    ("total", "is_minimum"),
+    [(None, False), (0, False), (999, False), (1000, True), (1001, True)],
+)
+def test_deal_search_total_is_minimum_at_krogers_limit(
+    total: int | None, is_minimum: bool
+) -> None:
+    found = DealSearch(deals=(), total=total, capped=False)
+    assert found.total_is_minimum is is_minimum

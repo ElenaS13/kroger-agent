@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wraps the Kroger public API (`https://api.kroger.com/v1`). Early stage: so far it has only a thin HTTP client.
+Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wraps the Kroger public API (`https://api.kroger.com/v1`). Early stage: a thin HTTP client and a hand-written Claude tool-use loop that answers deal questions.
 
 ## Commands
 
 ```bash
 uv sync                                  # install deps + dev group (mypy, pytest, ruff)
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
-uv run kroger-agent                      # console script -> kroger_agent:main (currently a placeholder)
+uv run kroger-agent "cheapest eggs?" --zip 90024   # ask Claude; calls the real Kroger and Anthropic APIs
 uv run ruff check . && uv run ruff format .
 uv run mypy --strict src tests scripts
 uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
@@ -57,9 +57,10 @@ Apply this to every change:
 
 ## Configuration
 
-Credentials come from environment variables. Entry points (currently only the `__main__` block in `client.py`) call `load_dotenv()` to fill them from `.env` (gitignored). Importing the client never loads `.env`; a test checks this.
+Credentials come from environment variables. Entry points (`kroger_agent:main` and the `__main__` block in `client.py`) call `load_dotenv()` to fill them from `.env` (gitignored). Importing the client never loads `.env`; a test checks this.
 - `KROGER_CLIENT_ID`
 - `KROGER_CLIENT_SECRET`
+- `ANTHROPIC_API_KEY`, for `kroger-agent` only (or sign in with `ant auth login`, which the SDK picks up)
 
 ## Architecture
 
@@ -67,15 +68,16 @@ Credentials come from environment variables. Entry points (currently only the `_
   - `get_token() -> Token`: OAuth2 **client-credentials** grant with scope `product.compact`. This only allows public product and location data. Cart or user endpoints would need the authorization-code flow and other scopes.
   - `find_store(zip_code) -> Location`: `/locations`, returns the nearest store. It raises `LookupError` if there is none. The store's `location_id` is needed for product search, because prices and stock are per store.
   - `search(term, location_id) -> list[Product]`: `/products`, returns up to 5 matches.
-  - `search_all(term, location_id) -> tuple[Deal, ...]`: every match, best deal first. No LLM.
+  - `search_all(term, location_id) -> DealSearch`: every match, best deal first, plus Kroger's `total` and a `capped` flag. No LLM.
     - Pages through `/products` with `filter.limit=PAGE_SIZE` (50, Kroger's max) and a **0-based** `filter.start`. A live call showed this, though the docs say 1..250. `start` above 250 gets a 400.
-    - Stops on a short page, when `meta.pagination.total` is reached, or at `MAX_PAGES` (5, so 250 products). Hitting the cap logs a warning.
+    - Stops on a short page, when `meta.pagination.total` is reached, or at `MAX_PAGES` (5, so 250 products). Hitting the cap logs a warning and sets `capped=True`.
     - Term search is fuzzy and its order can shift between pages, so a product seen twice is kept once, by `product_id`.
     - `_best_first` sorts: on sale by `pct_off` (highest first), then other priced, then unpriced. Ties sort by description.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
   - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper. `ProductsResponse.meta.pagination` is optional, because Kroger's doc examples show `"meta": {}`. Only `total` is modeled, so odd `start`/`limit` values can't fail a search.
   - `Product.product_id` is required, because removing duplicates depends on it. A product without it fails validation, in `search()` too.
+  - `DealSearch` (frozen) holds `deals`, `total` (Kroger's `pagination.total` from the last page read, or `None` when Kroger sent none) and `capped`. Kroger's count stops at `KROGER_MAX_TOTAL` (1000), so `total_is_minimum` is true at that value.
   - `Deal` is a frozen plain `BaseModel` that `search_all` builds with `Deal.from_product`; it is not parsed from the API, so it has no camelCase aliases. Its `regular`, `promo` and `pct_off` fields are `Decimal | None`.
     - A promo that is 0 or not below the regular price means not on sale, so `promo` and `pct_off` are `None`.
     - `pct_off` is rounded half-up to 0.1. With no price at the store, all three are `None`. `on_sale` is `pct_off is not None`.
@@ -95,4 +97,15 @@ Credentials come from environment variables. Entry points (currently only the `_
     - By default it scans only a PR's first commit: a cached marker from any earlier commit turns later scans off, even if that first scan failed. The workflow sets `run-every-commit: true` so every push is scanned. That costs more per PR and may repeat comments on findings that are still there. Don't remove it, or later pushes go unreviewed and the "missing results" check fails every time.
   - The security-review project publishes no releases, so its pin is a `main` commit with a `# main @ YYYY-MM-DD` comment. `tests/test_github_actions.py` allows that only for actions in `UNTAGGED_ACTIONS`. Dependabot can't update that pin, so refresh it by hand.
   - Both read CLAUDE.md from the PR's own checkout, so a PR can change the rules it's reviewed against. Review changes to CLAUDE.md yourself.
-- `src/kroger_agent/__init__.py:main` is still the `uv init` placeholder. It is not yet connected to the client.
+- `src/kroger_agent/agent.py` holds `run_agent(question, zip_code, *, client, kroger) -> str`, a hand-written tool-use loop on `client.messages.create` (no framework, no Tool Runner).
+  - `MODEL` (`claude-haiku-5-5`) is the one place to switch models. Haiku 5.5 has no server-side refusal fallback, so requests send no `fallbacks`; add `fallbacks="default"` if `MODEL` moves to Sonnet/Opus 5.5. No `tool_choice` is sent, because forcing a tool returns a 400 on Opus/Sonnet 5.5.
+  - One tool, `search_deals(term)` (`strict: true`), wraps `search_all`. The store is found once from the zip, so Claude can't pick a `location_id`.
+  - Each turn appends the whole `response.content`, because thinking (on by default) must go back unchanged. All `tool_result`s of a turn go back in one user message.
+  - `end_turn` returns the text. `refusal`, `max_tokens`, any other stop reason, an empty answer, or `MAX_TURNS` (8) calls raise `AgentError`.
+  - Tool failures (unknown tool, invalid input, Kroger HTTP or network errors) go back as `is_error` results with a short message, never raised mid-loop.
+  - Results carry Kroger's `total`, `total_is_minimum`, `capped`, and up to `MAX_DEALS` (10) `DealSummary`s: description plus money as `"$1.99"` strings (`:.2f`), with no `product_id` and no floats.
+  - The system prompt says: every price must come from a `search_deals` result; when `capped`, say "showing top results", the biggest discounts among the first `MAX_PAGES * PAGE_SIZE` (250) matches, never "first results"; say "at least <total>" when `total_is_minimum`; state no count when `total` is null; no per-unit price comparisons unless every compared item's size is in the results.
+- `src/kroger_agent/__init__.py:main` is the `kroger-agent` console script: `QUESTION --zip ZIP`, prints the answer. `anthropic` is a runtime dependency for this.
+  - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it exits 1 with a hint, because the SDK would raise a bare `TypeError` on the first request.
+  - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` print one line to stderr and exit 1. For API errors, `_describe` prints only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.
+- Tests for `agent.py` and `main` replace the Anthropic client with a fake object (the SDK's `httpx2` isn't intercepted by respx) and stub `KrogerClient`.

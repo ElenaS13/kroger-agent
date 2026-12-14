@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 from kroger_agent.models import (
     Deal,
+    DealSearch,
     Location,
     LocationsResponse,
     Price,
@@ -110,15 +111,18 @@ class KrogerClient:
         )
         return ProductsResponse.model_validate_json(r.content).data
 
-    def search_all(self, term: str, location_id: str) -> tuple[Deal, ...]:
+    def search_all(self, term: str, location_id: str) -> DealSearch:
         """Every match for `term` at the store, up to MAX_PAGES pages, best deals first.
 
         Pages are requested with a 0-based `filter.start` offset. Kroger's docs
         say 1..250, but a live call with 0 returned the first result. Term search is
         fuzzy and its order can shift between requests, so a product seen on
-        two pages is kept once.
+        two pages is kept once. The result also carries Kroger's match count and
+        whether the page cap cut the search short.
         """
         seen: dict[str, Deal] = {}
+        total: int | None = None  # None until a page carries pagination
+        capped = False
         for page in range(MAX_PAGES):
             start = page * PAGE_SIZE
             r = self._get(
@@ -134,17 +138,20 @@ class KrogerClient:
             for product in reply.data:
                 seen.setdefault(product.product_id, Deal.from_product(product))
             pagination = reply.meta.pagination if reply.meta else None
+            if pagination is not None:
+                total = pagination.total
             if len(reply.data) < PAGE_SIZE or (
                 pagination is not None and start + PAGE_SIZE >= pagination.total
             ):
                 break
         else:
+            capped = True
             log.warning(
                 "search_all(%r) stopped at the %d-page cap; more results exist",
                 term,
                 MAX_PAGES,
             )
-        return _best_first(seen.values())
+        return DealSearch(deals=_best_first(seen.values()), total=total, capped=capped)
 
 
 def _best_first(deals: Iterable[Deal]) -> tuple[Deal, ...]:

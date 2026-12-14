@@ -320,9 +320,11 @@ def test_search_all_follows_pages_until_a_short_one(
         _page(range(100, 120), 100, total=1000),  # short: the last page
     ]
 
-    deals = kroger.search_all("milk", "70300022")
+    found = kroger.search_all("milk", "70300022")
 
-    assert len(deals) == 120
+    assert len(found.deals) == 120
+    assert found.total == 1000  # Kroger's count, not how many were read
+    assert found.capped is False
     assert _starts(route) == [0, 50, 100]
     request = route.calls.last.request
     assert request.url.params["filter.term"] == "milk"
@@ -337,7 +339,8 @@ def test_search_all_stops_when_total_is_reached(
     route = respx_mock.get(f"{BASE}/products")
     route.side_effect = [_page(range(0, 50), 0, total=50)]  # full page, but all
 
-    assert len(kroger.search_all("milk", "70300022")) == 50
+    found = kroger.search_all("milk", "70300022")
+    assert (len(found.deals), found.total, found.capped) == (50, 50, False)
     assert _starts(route) == [0]
 
 
@@ -348,7 +351,8 @@ def test_search_all_without_pagination_meta_stops_on_an_empty_page(
     route = respx_mock.get(f"{BASE}/products")
     route.side_effect = [_page(range(0, 50), 0), _page([], 50)]  # meta is {}
 
-    assert len(kroger.search_all("milk", "70300022")) == 50
+    found = kroger.search_all("milk", "70300022")
+    assert (len(found.deals), found.total, found.capped) == (50, None, False)
     assert _starts(route) == [0, 50]
 
 
@@ -360,7 +364,8 @@ def test_search_all_no_results(
         json={"data": [], "meta": {"pagination": {"start": 0, "limit": 50, "total": 0}}}
     )
 
-    assert kroger.search_all("durian jam", "70300022") == ()
+    found = kroger.search_all("durian jam", "70300022")
+    assert (found.deals, found.total, found.capped) == ((), 0, False)
     assert route.call_count == 1
 
 
@@ -376,12 +381,29 @@ def test_search_all_stops_at_the_page_cap_and_warns(
         for s in range(0, MAX_PAGES * PAGE_SIZE, PAGE_SIZE)
     ]
 
-    deals = kroger.search_all("milk", "70300022")
+    found = kroger.search_all("milk", "70300022")
 
-    assert len(deals) == MAX_PAGES * PAGE_SIZE
+    assert len(found.deals) == MAX_PAGES * PAGE_SIZE
+    assert found.total == 1000
+    assert found.capped is True
     assert _starts(route) == [0, 50, 100, 150, 200]
     assert max(_starts(route)) <= 250  # Kroger answers 400 above 250
     assert "page cap" in caplog.text
+
+
+def test_search_all_is_not_capped_when_the_last_page_reaches_total(
+    respx_mock: respx.MockRouter, kroger: KrogerClient
+) -> None:
+    _mock_token(respx_mock)
+    route = respx_mock.get(f"{BASE}/products")
+    cap = MAX_PAGES * PAGE_SIZE
+    route.side_effect = [
+        _page(range(s, s + PAGE_SIZE), s, total=cap) for s in range(0, cap, PAGE_SIZE)
+    ]
+
+    found = kroger.search_all("milk", "70300022")
+
+    assert (len(found.deals), found.total, found.capped) == (cap, cap, False)
 
 
 def test_search_all_keeps_a_product_seen_on_two_pages_once(
@@ -394,7 +416,7 @@ def test_search_all_keeps_a_product_seen_on_two_pages_once(
         _page([str(p) for p in range(49, 59)], 50, total=60),  # "49" again
     ]
 
-    deals = kroger.search_all("milk", "70300022")
+    deals = kroger.search_all("milk", "70300022").deals
 
     ids = [d.product_id for d in deals]
     assert len(ids) == len(set(ids)) == 59
@@ -418,7 +440,7 @@ def test_search_all_sorts_sales_by_pct_off_then_priced_then_unpriced(
         }
     )
 
-    deals = kroger.search_all("milk", "70300022")
+    deals = kroger.search_all("milk", "70300022").deals
 
     assert [d.product_id for d in deals] == [
         "half",
