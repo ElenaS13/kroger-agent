@@ -26,6 +26,14 @@ NO_STREAMLIT = (
 BAD_ZIP = "Enter a 5-digit ZIP code."
 NO_QUESTION = "Enter a question."
 UNEXPECTED = "Something went wrong. The details are in the terminal."
+# Local only: Streamlit listens on every interface by default, which would let
+# anyone on the network click Ask and spend API credits. No Deploy button, and
+# no usage stats sent to Streamlit.
+SERVER_CONFIG = {
+    "server.address": "localhost",
+    "client.toolbarMode": "minimal",
+    "browser.gatherUsageStats": False,
+}
 
 _ZIP = re.compile(r"[0-9]{5}")  # not \d, which also matches non-ASCII digits
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|~<>$])")
@@ -176,7 +184,8 @@ def main() -> int:
     except ImportError:
         print(NO_STREAMLIT, file=sys.stderr)
         return 1
-    st.App(Path(__file__), on_script_error=_on_script_error).run()
+    app = st.App(Path(__file__), on_script_error=_on_script_error)
+    app.run(config=SERVER_CONFIG)
     return 0
 
 

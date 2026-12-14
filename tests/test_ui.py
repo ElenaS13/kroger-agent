@@ -179,11 +179,12 @@ def test_main_serves_this_file_with_the_error_backstop(
         def __init__(self, script_path: Path, **kwargs: Any) -> None:
             served.append({"script_path": script_path, **kwargs})
 
-        def run(self) -> None:
-            pass
+        def run(self, *, config: dict[str, Any]) -> None:
+            served[-1]["config"] = config
 
     monkeypatch.setattr(st, "App", FakeApp)
     assert ui.main() == 0
     [call] = served
     assert call["script_path"] == Path(ui.__file__)
     assert call["on_script_error"] is ui._on_script_error
+    assert call["config"]["server.address"] == "localhost"  # not the network
