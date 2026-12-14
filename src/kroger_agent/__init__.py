@@ -22,9 +22,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     load_dotenv()  # here, not on import, so importing never reads .env
     try:
-        answer = ask(question, zip_code)
+        result = ask(question, zip_code)
     except UserError as e:
         print(f"kroger-agent: {e}", file=sys.stderr)
         return 1
-    print(answer)
+    print(result.answer)
     return 0

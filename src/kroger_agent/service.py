@@ -7,7 +7,7 @@ handling can't drift between them and never shows a key, header or traceback.
 import anthropic
 import httpx
 
-from kroger_agent.agent import AgentError, run_agent
+from kroger_agent.agent import AgentError, AgentResult, run_agent_with_deals
 from kroger_agent.client import KrogerClient
 
 NO_CREDENTIALS = (
@@ -46,7 +46,7 @@ def describe(error: Exception) -> str:
             return str(error)
 
 
-def ask(question: str, zip_code: str) -> str:
+def ask(question: str, zip_code: str) -> AgentResult:
     """Answer `question` for the store nearest `zip_code`.
 
     Credentials come from the environment; callers load .env first. Raises
@@ -57,7 +57,9 @@ def ask(question: str, zip_code: str) -> str:
         with anthropic.Anthropic() as client, KrogerClient() as kroger:
             if not _has_credentials(client):
                 raise UserError(NO_CREDENTIALS)
-            return run_agent(question, zip_code, client=client, kroger=kroger)
+            return run_agent_with_deals(
+                question, zip_code, client=client, kroger=kroger
+            )
     except KeyError:
         raise
     except (
