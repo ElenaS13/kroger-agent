@@ -13,6 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict
 
+from kroger_agent import trace
 from kroger_agent.agent import AgentResult, DealSummary
 from kroger_agent.models import Deal
 from kroger_agent.service import UserError, ask
@@ -140,7 +141,7 @@ def _run_pending() -> None:
     question, zip_code = state.pending
     try:
         with st.spinner("Searching deals…", show_time=True):
-            state.result = ask(question, zip_code)
+            state.result = ask(question, zip_code, trace_dir=trace.trace_dir())
     except UserError as e:
         state.error = str(e)
     except Exception:  # Streamlit's rerun/stop signals are BaseException

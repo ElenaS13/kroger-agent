@@ -76,7 +76,22 @@ class FakeMessages:
         return self.responses.pop(0)
 
 
+def usage(
+    input_tokens: int = 100,
+    output_tokens: int = 20,
+    cache_read: int | None = None,
+    cache_creation: int | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_creation,
+    )
+
+
 def _reply(stop_reason: str, *blocks: SimpleNamespace, **extra: Any) -> SimpleNamespace:
+    extra.setdefault("usage", usage())
     return SimpleNamespace(stop_reason=stop_reason, content=list(blocks), **extra)
 
 

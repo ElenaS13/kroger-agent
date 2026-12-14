@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from kroger_agent.client import MAX_PAGES, PAGE_SIZE, KrogerClient, best_first
 from kroger_agent.models import Deal
+from kroger_agent.trace import ToolTrace, TraceRecorder
 
 # One constant so the model can be switched later. Claude Haiku 5.5 has no
 # server-side refusal fallback, so requests send no `fallbacks`; add
@@ -130,63 +131,112 @@ class SearchDealsResult(BaseModel):
 
 def _search_deals(
     kroger: KrogerClient, store_name: str, location_id: str, term: str
-) -> tuple[str, tuple[Deal, ...]]:
-    """The tool result's JSON, and the deals it holds."""
+) -> tuple[SearchDealsResult, tuple[Deal, ...]]:
+    """The tool result, and the deals it holds."""
     found = kroger.search_all(term, location_id)
     shown = found.deals[:MAX_DEALS]
-    content = SearchDealsResult(
+    result = SearchDealsResult(
         store=store_name,
         term=term,
         total=found.total,
         total_is_minimum=found.total_is_minimum,
         capped=found.capped,
         deals=tuple(DealSummary.from_deal(d) for d in shown),
-    ).model_dump_json()
-    return content, shown
+    )
+    return result, shown
+
+
+ToolOutcome = tuple[ToolResultBlockParam, tuple[Deal, ...], ToolTrace]
 
 
 def _run_tool(
-    block: ToolUseBlock, kroger: KrogerClient, store_name: str, location_id: str
-) -> tuple[ToolResultBlockParam, tuple[Deal, ...]]:
-    """Run one tool call; return its result and the deals sent to Claude.
+    block: ToolUseBlock,
+    kroger: KrogerClient,
+    store_name: str,
+    location_id: str,
+    recorder: TraceRecorder,
+) -> ToolOutcome:
+    """Run one tool call; return its result, the deals sent to Claude and its trace.
 
     Failures go back to Claude as is_error results, with no deals.
     """
     if block.name != TOOL_NAME:
-        return _error(block, f"Unknown tool {block.name!r}"), ()
+        return _error(block, f"Unknown tool {block.name!r}")
     try:
         args = SearchDealsInput.model_validate(block.input)
     except ValidationError as e:
         return _error(
             block, f"Invalid input for {TOOL_NAME}: {e.error_count()} error(s)"
-        ), ()
+        )
     # Kept apart from the input check: a ValidationError here is Kroger's reply
     # failing its model, not Claude's input, and Claude shouldn't retry on it.
+    term = args.term
+    start = recorder.clock()
     try:
-        content, deals = _search_deals(kroger, store_name, location_id, args.term)
+        found, deals = _search_deals(kroger, store_name, location_id, term)
     except ValidationError as e:
-        log.warning("Kroger data for %r failed validation: %s", args.term, e)
-        return _error(block, "Kroger returned data in an unexpected format."), ()
+        log.warning("Kroger data for %r failed validation: %s", term, e)
+        message = "Kroger returned data in an unexpected format."
+        return _error(block, message, term, recorder.ms_since(start))
     except httpx.HTTPStatusError as e:
-        status = e.response.status_code
-        return _error(block, f"Kroger search failed: HTTP {status}"), ()
+        message = f"Kroger search failed: HTTP {e.response.status_code}"
+        return _error(block, message, term, recorder.ms_since(start))
     except httpx.TransportError as e:
-        return _error(block, f"Kroger search failed: {type(e).__name__}"), ()
+        message = f"Kroger search failed: {type(e).__name__}"
+        return _error(block, message, term, recorder.ms_since(start))
+    kroger_ms = recorder.ms_since(start)
     result: ToolResultBlockParam = {
         "type": "tool_result",
         "tool_use_id": block.id,
-        "content": content,
+        "content": found.model_dump_json(),
     }
-    return result, deals
+    trace = ToolTrace(
+        name=block.name,
+        term=term,
+        is_error=False,
+        error=None,
+        deal_count=len(found.deals),
+        total=found.total,
+        total_is_minimum=found.total_is_minimum,
+        capped=found.capped,
+        prices=tuple(
+            p for d in found.deals for p in (d.regular, d.promo) if p is not None
+        ),
+        kroger_ms=kroger_ms,
+    )
+    return result, deals, trace
 
 
-def _error(block: ToolUseBlock, message: str) -> ToolResultBlockParam:
-    return {
+def _error(
+    block: ToolUseBlock,
+    message: str,
+    term: str | None = None,
+    kroger_ms: int | None = None,
+) -> ToolOutcome:
+    """An is_error result for Claude, no deals, and its trace.
+
+    `term` is None when the input failed validation; `kroger_ms` is None when
+    Kroger wasn't called.
+    """
+    result: ToolResultBlockParam = {
         "type": "tool_result",
         "tool_use_id": block.id,
         "content": message,
         "is_error": True,
     }
+    trace = ToolTrace(
+        name=block.name,
+        term=term,
+        is_error=True,
+        error=message,
+        deal_count=None,
+        total=None,
+        total_is_minimum=None,
+        capped=None,
+        prices=(),
+        kroger_ms=kroger_ms,
+    )
+    return result, (), trace
 
 
 def _final_text(response: Message) -> str:
@@ -213,12 +263,37 @@ def run_agent_with_deals(
     *,
     client: anthropic.Anthropic,
     kroger: KrogerClient,
+    recorder: TraceRecorder | None = None,
 ) -> AgentResult:
-    """run_agent, plus the deals Claude saw, so a UI can show them as data."""
+    """run_agent, plus the deals Claude saw, so a UI can show them as data.
+
+    `recorder` collects the run's trace, failures included (the error is
+    recorded, then re-raised). None: a throwaway recorder, nothing is written.
+    """
+    if recorder is None:
+        recorder = TraceRecorder(question, zip_code, MODEL)
+    try:
+        result = _loop(question, zip_code, client, kroger, recorder)
+    except BaseException as e:
+        recorder.fail(e)
+        raise
+    recorder.finish(result.answer)
+    return result
+
+
+def _loop(
+    question: str,
+    zip_code: str,
+    client: anthropic.Anthropic,
+    kroger: KrogerClient,
+    recorder: TraceRecorder,
+) -> AgentResult:
     store = kroger.find_store(zip_code)  # fixed for the whole run
+    recorder.set_store(store.location_id, store.name)
     seen: dict[str, Deal] = {}  # by product_id; first seen wins
     messages: list[MessageParam] = [{"role": "user", "content": question}]
     for _ in range(MAX_TURNS):
+        start = recorder.clock()
         response = client.messages.create(
             model=MODEL,
             max_tokens=MAX_TOKENS,
@@ -226,6 +301,7 @@ def run_agent_with_deals(
             tools=TOOLS,
             messages=messages,
         )
+        recorder.add_turn(response, recorder.ms_since(start))
         match response.stop_reason:
             case "end_turn":
                 answer = _final_text(response)
@@ -246,7 +322,10 @@ def run_agent_with_deals(
         results: list[ToolResultBlockParam] = []
         for b in response.content:
             if b.type == "tool_use":
-                result, deals = _run_tool(b, kroger, store.name, store.location_id)
+                result, deals, trace = _run_tool(
+                    b, kroger, store.name, store.location_id, recorder
+                )
+                recorder.add_tool(trace)
                 results.append(result)
                 for d in deals:
                     seen.setdefault(d.product_id, d)

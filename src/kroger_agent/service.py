@@ -4,10 +4,13 @@ Both front ends call `ask` and show `UserError`'s one-line message, so error
 handling can't drift between them and never shows a key, header or traceback.
 """
 
+from pathlib import Path
+
 import anthropic
 import httpx
 
-from kroger_agent.agent import AgentError, AgentResult, run_agent_with_deals
+from kroger_agent import trace
+from kroger_agent.agent import MODEL, AgentError, AgentResult, run_agent_with_deals
 from kroger_agent.client import KrogerClient
 
 NO_CREDENTIALS = (
@@ -46,19 +49,34 @@ def describe(error: Exception) -> str:
             return str(error)
 
 
-def ask(question: str, zip_code: str) -> AgentResult:
+def ask(question: str, zip_code: str, *, trace_dir: Path | None = None) -> AgentResult:
     """Answer `question` for the store nearest `zip_code`.
 
     Credentials come from the environment; callers load .env first. Raises
     UserError for expected failures. KeyError propagates with its traceback:
     it's a LookupError too, but means a bug or a missing env var.
+
+    With `trace_dir`, every run appends a trace there, failed runs included.
+    None: no trace is written.
     """
+    recorder = trace.TraceRecorder(question, zip_code, MODEL)
+    try:
+        return _ask(question, zip_code, recorder)
+    except BaseException as e:
+        recorder.fail(e)  # keeps the agent's own error if it recorded one
+        raise
+    finally:
+        if trace_dir is not None:
+            trace.save(recorder, trace_dir)
+
+
+def _ask(question: str, zip_code: str, recorder: trace.TraceRecorder) -> AgentResult:
     try:
         with anthropic.Anthropic() as client, KrogerClient() as kroger:
             if not _has_credentials(client):
                 raise UserError(NO_CREDENTIALS)
             return run_agent_with_deals(
-                question, zip_code, client=client, kroger=kroger
+                question, zip_code, client=client, kroger=kroger, recorder=recorder
             )
     except KeyError:
         raise
