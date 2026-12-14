@@ -17,7 +17,7 @@ from anthropic.types import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from kroger_agent.client import MAX_PAGES, PAGE_SIZE, KrogerClient
+from kroger_agent.client import MAX_PAGES, PAGE_SIZE, KrogerClient, best_first
 from kroger_agent.models import Deal
 
 # One constant so the model can be switched later. Claude Haiku 5.5 has no
@@ -79,6 +79,18 @@ class AgentError(RuntimeError):
     """The loop could not produce an answer (refusal, cut off, too many turns)."""
 
 
+class AgentResult(BaseModel):
+    """Claude's answer plus the deals its searches returned, for a UI to show."""
+
+    model_config = ConfigDict(frozen=True)
+
+    answer: str
+    # Every deal sent to Claude in a successful search_deals result, best
+    # first, each product once. Empty when Claude searched nothing or every
+    # search failed. Can hold more items than the answer mentions.
+    deals: tuple[Deal, ...]
+
+
 class SearchDealsInput(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -118,42 +130,54 @@ class SearchDealsResult(BaseModel):
 
 def _search_deals(
     kroger: KrogerClient, store_name: str, location_id: str, term: str
-) -> str:
+) -> tuple[str, tuple[Deal, ...]]:
+    """The tool result's JSON, and the deals it holds."""
     found = kroger.search_all(term, location_id)
-    return SearchDealsResult(
+    shown = found.deals[:MAX_DEALS]
+    content = SearchDealsResult(
         store=store_name,
         term=term,
         total=found.total,
         total_is_minimum=found.total_is_minimum,
         capped=found.capped,
-        deals=tuple(DealSummary.from_deal(d) for d in found.deals[:MAX_DEALS]),
+        deals=tuple(DealSummary.from_deal(d) for d in shown),
     ).model_dump_json()
+    return content, shown
 
 
 def _run_tool(
     block: ToolUseBlock, kroger: KrogerClient, store_name: str, location_id: str
-) -> ToolResultBlockParam:
-    """Run one tool call. Failures go back to Claude as is_error results."""
+) -> tuple[ToolResultBlockParam, tuple[Deal, ...]]:
+    """Run one tool call; return its result and the deals sent to Claude.
+
+    Failures go back to Claude as is_error results, with no deals.
+    """
     if block.name != TOOL_NAME:
-        return _error(block, f"Unknown tool {block.name!r}")
+        return _error(block, f"Unknown tool {block.name!r}"), ()
     try:
         args = SearchDealsInput.model_validate(block.input)
     except ValidationError as e:
         return _error(
             block, f"Invalid input for {TOOL_NAME}: {e.error_count()} error(s)"
-        )
+        ), ()
     # Kept apart from the input check: a ValidationError here is Kroger's reply
     # failing its model, not Claude's input, and Claude shouldn't retry on it.
     try:
-        content = _search_deals(kroger, store_name, location_id, args.term)
+        content, deals = _search_deals(kroger, store_name, location_id, args.term)
     except ValidationError as e:
         log.warning("Kroger data for %r failed validation: %s", args.term, e)
-        return _error(block, "Kroger returned data in an unexpected format.")
+        return _error(block, "Kroger returned data in an unexpected format."), ()
     except httpx.HTTPStatusError as e:
-        return _error(block, f"Kroger search failed: HTTP {e.response.status_code}")
+        status = e.response.status_code
+        return _error(block, f"Kroger search failed: HTTP {status}"), ()
     except httpx.TransportError as e:
-        return _error(block, f"Kroger search failed: {type(e).__name__}")
-    return {"type": "tool_result", "tool_use_id": block.id, "content": content}
+        return _error(block, f"Kroger search failed: {type(e).__name__}"), ()
+    result: ToolResultBlockParam = {
+        "type": "tool_result",
+        "tool_use_id": block.id,
+        "content": content,
+    }
+    return result, deals
 
 
 def _error(block: ToolUseBlock, message: str) -> ToolResultBlockParam:
@@ -180,7 +204,19 @@ def run_agent(
     kroger: KrogerClient,
 ) -> str:
     """Answer `question` about deals at the Kroger store nearest `zip_code`."""
+    return run_agent_with_deals(question, zip_code, client=client, kroger=kroger).answer
+
+
+def run_agent_with_deals(
+    question: str,
+    zip_code: str,
+    *,
+    client: anthropic.Anthropic,
+    kroger: KrogerClient,
+) -> AgentResult:
+    """run_agent, plus the deals Claude saw, so a UI can show them as data."""
     store = kroger.find_store(zip_code)  # fixed for the whole run
+    seen: dict[str, Deal] = {}  # by product_id; first seen wins
     messages: list[MessageParam] = [{"role": "user", "content": question}]
     for _ in range(MAX_TURNS):
         response = client.messages.create(
@@ -192,7 +228,8 @@ def run_agent(
         )
         match response.stop_reason:
             case "end_turn":
-                return _final_text(response)
+                answer = _final_text(response)
+                return AgentResult(answer=answer, deals=best_first(seen.values()))
             case "tool_use":
                 pass
             case "refusal":
@@ -206,11 +243,13 @@ def run_agent(
                 raise AgentError(f"Unexpected stop_reason {other!r}.")
         # Thinking blocks must go back unchanged, so the whole content is kept.
         messages.append({"role": "assistant", "content": response.content})
-        results = [
-            _run_tool(b, kroger, store.name, store.location_id)
-            for b in response.content
-            if b.type == "tool_use"
-        ]
+        results: list[ToolResultBlockParam] = []
+        for b in response.content:
+            if b.type == "tool_use":
+                result, deals = _run_tool(b, kroger, store.name, store.location_id)
+                results.append(result)
+                for d in deals:
+                    seen.setdefault(d.product_id, d)
         if not results:  # an empty user message would get a 400 from the API
             raise AgentError("Claude stopped to use a tool but called none.")
         # All results in one user message, matched by tool_use_id.

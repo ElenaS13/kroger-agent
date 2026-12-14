@@ -12,6 +12,7 @@ Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wra
 uv sync                                  # install deps + dev group (mypy, pytest, ruff)
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent "cheapest eggs?" --zip 90024   # ask Claude; calls the real Kroger and Anthropic APIs
+uv run --extra ui kroger-agent-ui                 # local Streamlit UI; same real API calls per click
 uv run ruff check . && uv run ruff format .
 uv run mypy --strict src tests scripts
 uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
@@ -72,7 +73,7 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
     - Pages through `/products` with `filter.limit=PAGE_SIZE` (50, Kroger's max) and a **0-based** `filter.start`. A live call showed this, though the docs say 1..250. `start` above 250 gets a 400.
     - Stops on a short page, when `meta.pagination.total` is reached, or at `MAX_PAGES` (5, so 250 products). Hitting the cap logs a warning and sets `capped=True`.
     - Term search is fuzzy and its order can shift between pages, so a product seen twice is kept once, by `product_id`.
-    - `_best_first` sorts: on sale by `pct_off` (highest first), then other priced, then unpriced. Ties sort by description.
+    - `best_first` sorts: on sale by `pct_off` (highest first), then other priced, then unpriced. Ties sort by description.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
   - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper. `ProductsResponse.meta.pagination` is optional, because Kroger's doc examples show `"meta": {}`. Only `total` is modeled, so odd `start`/`limit` values can't fail a search.
@@ -97,7 +98,8 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
     - By default it scans only a PR's first commit: a cached marker from any earlier commit turns later scans off, even if that first scan failed. The workflow sets `run-every-commit: true` so every push is scanned. That costs more per PR and may repeat comments on findings that are still there. Don't remove it, or later pushes go unreviewed and the "missing results" check fails every time.
   - The security-review project publishes no releases, so its pin is a `main` commit with a `# main @ YYYY-MM-DD` comment. `tests/test_github_actions.py` allows that only for actions in `UNTAGGED_ACTIONS`. Dependabot can't update that pin, so refresh it by hand.
   - Both read CLAUDE.md from the PR's own checkout, so a PR can change the rules it's reviewed against. Review changes to CLAUDE.md yourself.
-- `src/kroger_agent/agent.py` holds `run_agent(question, zip_code, *, client, kroger) -> str`, a hand-written tool-use loop on `client.messages.create` (no framework, no Tool Runner).
+- `src/kroger_agent/agent.py` holds `run_agent_with_deals(question, zip_code, *, client, kroger) -> AgentResult`, a hand-written tool-use loop on `client.messages.create` (no framework, no Tool Runner). `run_agent` (same arguments) returns just `.answer`.
+  - `AgentResult.deals` holds every `Deal` sent to Claude in a successful `search_deals` result (up to `MAX_DEALS` per search), each `product_id` once, sorted by `best_first`. It can hold more items than the answer mentions.
   - `MODEL` (`claude-haiku-5-5`) is the one place to switch models. Haiku 5.5 has no server-side refusal fallback, so requests send no `fallbacks`; add `fallbacks="default"` if `MODEL` moves to Sonnet/Opus 5.5. No `tool_choice` is sent, because forcing a tool returns a 400 on Opus/Sonnet 5.5.
   - One tool, `search_deals(term)` (`strict: true`), wraps `search_all`. The store is found once from the zip, so Claude can't pick a `location_id`.
   - Each turn appends the whole `response.content`, because thinking (on by default) must go back unchanged. All `tool_result`s of a turn go back in one user message.
@@ -105,7 +107,16 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
   - Tool failures (unknown tool, invalid input, Kroger HTTP or network errors) go back as `is_error` results with a short message, never raised mid-loop.
   - Results carry Kroger's `total`, `total_is_minimum`, `capped`, and up to `MAX_DEALS` (10) `DealSummary`s: description plus money as `"$1.99"` strings (`:.2f`), with no `product_id` and no floats.
   - The system prompt says: every price must come from a `search_deals` result; when `capped`, say "showing top results", the biggest discounts among the first `MAX_PAGES * PAGE_SIZE` (250) matches, never "first results"; say "at least <total>" when `total_is_minimum`; state no count when `total` is null; no per-unit price comparisons unless every compared item's size is in the results.
-- `src/kroger_agent/__init__.py:main` is the `kroger-agent` console script: `QUESTION --zip ZIP`, prints the answer. `anthropic` is a runtime dependency for this.
-  - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it exits 1 with a hint, because the SDK would raise a bare `TypeError` on the first request.
-  - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` print one line to stderr and exit 1. For API errors, `_describe` prints only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.
+- `src/kroger_agent/service.py:ask(question, zip_code) -> AgentResult` is the one entry the CLI and UI share, so their error handling can't drift. Callers load `.env` first.
+  - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it raises `UserError(NO_CREDENTIALS)`, because the SDK would raise a bare `TypeError` on the first request.
+  - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` become a `UserError` whose text is one safe line. For API errors, `describe` gives only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.
+- `src/kroger_agent/__init__.py:main` is the `kroger-agent` console script: `QUESTION --zip ZIP`, prints the answer. On `UserError` it prints the message to stderr and exits 1. `anthropic` is a runtime dependency for this.
+- `src/kroger_agent/ui.py` is the local Streamlit UI, and `kroger-agent-ui` (`ui:main`) serves it with `st.App(...).run()`. It holds no agent, Kroger or prompt logic: it calls `service.ask` and draws `AgentResult`.
+  - Streamlit is in the `ui` extra for users and in the `dev` group, so `uv sync`, CI's mypy and pytest, and pip-audit cover it. The floor `>=1.58` is the first release whose `st.App` takes `on_script_error` (`st.App` itself arrived in 1.57).
+  - `streamlit` is imported inside functions, so `main()` can print an install hint and the pure helpers work without it. Streamlit runs the file as `__main__`, and `page()` runs under that guard.
+  - One click = one run: the Ask button's `on_click` callback validates input and sets `running`, and callbacks run before the rerun, so the button and both inputs are already disabled while `ask` runs. Inputs are disabled too, because editing one mid-run would rerun the script and repeat the call.
+  - `UserError` shows its one line. Any other `Exception` is logged with its traceback to the terminal, and the page shows `UNEXPECTED`. Streamlit's rerun/stop signals are `BaseException`, so they pass through. `on_script_error` is the backstop and hides Streamlit's traceback.
+  - Text from the catalog goes through `escape_markdown` (no links or emphasis). Claude's answer goes through `answer_markdown`, which escapes `\ [ ] < > $`: lists and bold still work, but links, images (which the browser would fetch) and `$...$` math don't. Catalog text Claude read could steer it into writing them.
+    - Streamlit's Markdown (GFM) also links bare URLs, `www.` hosts and email addresses, and a backslash escape doesn't stop it (checked in Chrome). Both functions put those in code spans, which are never linked; closing punctuation stays outside. Only a browser shows whether a link renders, so check any change to this in one, not just with AppTest.
+  - Tests use `AppTest.from_file` (no browser) and stub `service.ask` and `dotenv.load_dotenv`. The page imports both by name on every run, so patching the module attributes works.
 - Tests for `agent.py` and `main` replace the Anthropic client with a fake object (the SDK's `httpx2` isn't intercepted by respx) and stub `KrogerClient`.

@@ -341,3 +341,79 @@ def test_tool_use_stop_without_a_tool_call_raises() -> None:
     # Only one reply is scripted, so a second API call would fail with IndexError.
     with pytest.raises(AgentError, match="called none"):
         _run(FakeKroger(), reply)
+
+
+class FakeKrogerByTerm(FakeKroger):
+    """A FakeKroger that returns a different search result for each term."""
+
+    def __init__(self, results: dict[str, DealSearch | Exception]) -> None:
+        super().__init__()
+        self.by_term = results
+
+    def search_all(self, term: str, location_id: str) -> DealSearch:
+        self.result = self.by_term[term]
+        return super().search_all(term, location_id)
+
+
+def _run_with_deals(
+    kroger: FakeKroger, *responses: SimpleNamespace
+) -> agent.AgentResult:
+    client = cast(
+        anthropic.Anthropic, SimpleNamespace(messages=FakeMessages(*responses))
+    )
+    return agent.run_agent_with_deals(
+        "coffee deals?", "45202", client=client, kroger=cast(KrogerClient, kroger)
+    )
+
+
+def test_deals_from_every_search_come_back_once_best_first() -> None:
+    both = _deal("Latte 4pk", "6.00", "4.50")  # 25% off, found by both searches
+    kroger = FakeKrogerByTerm(
+        {
+            "coffee": _found(_deal("Beans 12oz", "10.00", "8.00"), both),
+            "latte": _found(both, _deal("Cold Brew", "4.00")),
+        }
+    )
+    result = _run_with_deals(
+        kroger,
+        _reply("tool_use", tool_use("a", "coffee"), tool_use("b", "latte")),
+        _reply("end_turn", text("Lattes are 25% off.")),
+    )
+    assert result.answer == "Lattes are 25% off."
+    assert [d.description for d in result.deals] == [
+        "Latte 4pk",  # 25% off
+        "Beans 12oz",  # 20% off
+        "Cold Brew",  # priced, not on sale
+    ]
+
+
+def test_deals_are_only_those_sent_to_claude() -> None:
+    many = [_deal(f"Coffee {i:02}", "5.00") for i in range(agent.MAX_DEALS + 5)]
+    result = _run_with_deals(
+        FakeKroger(_found(*many)),
+        _reply("tool_use", tool_use("a", "coffee")),
+        _reply("end_turn", text("Here are some coffees.")),
+    )
+    assert result.deals == tuple(many[: agent.MAX_DEALS])
+
+
+def test_failed_search_adds_no_deals() -> None:
+    kroger = FakeKrogerByTerm(
+        {
+            "coffee": httpx.ConnectError("no route"),
+            "tea": _found(_deal("Green Tea", "3.00", "2.00")),
+        }
+    )
+    result = _run_with_deals(
+        kroger,
+        _reply("tool_use", tool_use("a", "coffee"), tool_use("b", "tea")),
+        _reply("end_turn", text("Only tea came back.")),
+    )
+    assert [d.description for d in result.deals] == ["Green Tea"]
+
+
+def test_no_search_means_no_deals_and_run_agent_still_returns_text() -> None:
+    reply = _reply("end_turn", text("Ask me about a product."))
+    assert _run_with_deals(FakeKroger(), reply).deals == ()
+    answer, _ = _run(FakeKroger(), _reply("end_turn", text("Hi.")))
+    assert answer == "Hi."

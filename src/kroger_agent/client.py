@@ -151,10 +151,10 @@ class KrogerClient:
                 term,
                 MAX_PAGES,
             )
-        return DealSearch(deals=_best_first(seen.values()), total=total, capped=capped)
+        return DealSearch(deals=best_first(seen.values()), total=total, capped=capped)
 
 
-def _best_first(deals: Iterable[Deal]) -> tuple[Deal, ...]:
+def best_first(deals: Iterable[Deal]) -> tuple[Deal, ...]:
     """On sale by % off (highest first), then other priced, then unpriced.
 
     Ties sort by description so the order is the same on every run.

@@ -9,3 +9,9 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+# Symlinks into .venv that point to skills shipped inside the installed
+# streamlit package. They dangle without a matching .venv, and their text
+# changes with every dependency bump, unreviewed.
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit

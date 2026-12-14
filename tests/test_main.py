@@ -1,4 +1,7 @@
-"""Tests for the kroger-agent console script. run_agent and the clients are stubbed."""
+"""Tests for the kroger-agent console script and service.ask.
+
+run_agent_with_deals and the clients are stubbed.
+"""
 
 from typing import Any
 
@@ -8,7 +11,8 @@ import httpx2
 import pytest
 
 import kroger_agent
-from kroger_agent.agent import AgentError
+from kroger_agent import service
+from kroger_agent.agent import AgentError, AgentResult
 
 FAKE_KEY = "sk-ant-test-not-a-real-key"
 
@@ -31,25 +35,25 @@ class FakeAnthropic(FakeContext):
 
 @pytest.fixture
 def calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Stub the clients, .env loading and run_agent; record run_agent's calls."""
+    """Stub the clients, .env loading and the agent; record the agent's calls."""
     recorded: list[dict[str, Any]] = []
 
-    def fake_run_agent(question: str, zip_code: str, **kwargs: Any) -> str:
+    def fake_run_agent(question: str, zip_code: str, **kwargs: Any) -> AgentResult:
         recorded.append({"question": question, "zip_code": zip_code, **kwargs})
-        return "Eggs are $2.99."
+        return AgentResult(answer="Eggs are $2.99.", deals=())
 
-    monkeypatch.setattr(kroger_agent, "KrogerClient", FakeContext)
+    monkeypatch.setattr(service, "KrogerClient", FakeContext)
     monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
     monkeypatch.setattr(kroger_agent, "load_dotenv", lambda: True)
-    monkeypatch.setattr(kroger_agent, "run_agent", fake_run_agent)
+    monkeypatch.setattr(service, "run_agent_with_deals", fake_run_agent)
     return recorded
 
 
 def _fail_with(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    def failing(*args: object, **kwargs: object) -> str:
+    def failing(*args: object, **kwargs: object) -> AgentResult:
         raise error
 
-    monkeypatch.setattr(kroger_agent, "run_agent", failing)
+    monkeypatch.setattr(service, "run_agent_with_deals", failing)
 
 
 def test_prints_answer(
@@ -80,7 +84,7 @@ def test_no_credentials_exits_1_before_any_call(
 ) -> None:
     monkeypatch.setattr(FakeAnthropic, "api_key", empty_key)
     assert kroger_agent.main(["eggs?", "--zip", "90024"]) == 1
-    assert capsys.readouterr().err == f"kroger-agent: {kroger_agent.NO_CREDENTIALS}\n"
+    assert capsys.readouterr().err == f"kroger-agent: {service.NO_CREDENTIALS}\n"
     assert calls == []
 
 
@@ -196,8 +200,12 @@ def test_key_error_is_a_bug_and_keeps_its_traceback(
 def test_main_loads_dotenv_only_when_run(monkeypatch: pytest.MonkeyPatch) -> None:
     loaded: list[bool] = []
     monkeypatch.setattr(kroger_agent, "load_dotenv", lambda: loaded.append(True))
-    monkeypatch.setattr(kroger_agent, "KrogerClient", FakeContext)
+    monkeypatch.setattr(service, "KrogerClient", FakeContext)
     monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
-    monkeypatch.setattr(kroger_agent, "run_agent", lambda *a, **k: "ok")
+    monkeypatch.setattr(
+        service,
+        "run_agent_with_deals",
+        lambda *a, **k: AgentResult(answer="ok", deals=()),
+    )
     kroger_agent.main(["q", "--zip", "1"])
     assert loaded == [True]
