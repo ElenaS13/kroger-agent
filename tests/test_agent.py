@@ -1,0 +1,343 @@
+"""Tests for the tool-use loop. The Anthropic client and KrogerClient are fakes.
+
+The SDK sends through httpx2, which respx doesn't intercept, so the Anthropic
+client is replaced with an object that returns scripted responses.
+"""
+
+import copy
+import json
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any, cast
+
+import anthropic
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from kroger_agent import agent
+from kroger_agent.agent import AgentError, DealSummary, run_agent
+from kroger_agent.client import KrogerClient
+from kroger_agent.models import (
+    KROGER_MAX_TOTAL,
+    Deal,
+    DealSearch,
+    Location,
+    ProductsResponse,
+)
+
+STORE = Location.model_validate({"locationId": "01400943", "name": "Kroger Westwood"})
+
+
+def _deal(desc: str, regular: str | None, promo: str | None = None) -> Deal:
+    pct = None
+    if regular is not None and promo is not None:
+        pct = ((Decimal(regular) - Decimal(promo)) / Decimal(regular) * 100).quantize(
+            Decimal("0.1")
+        )
+    return Deal(
+        product_id=desc,
+        description=desc,
+        regular=Decimal(regular) if regular is not None else None,
+        promo=Decimal(promo) if promo is not None else None,
+        pct_off=pct,
+    )
+
+
+def _found(*deals: Deal, total: int | None = None, capped: bool = False) -> DealSearch:
+    """A search_all result. Kroger's total defaults to the number of deals."""
+    return DealSearch(
+        deals=deals, total=len(deals) if total is None else total, capped=capped
+    )
+
+
+class FakeKroger:
+    def __init__(self, result: DealSearch | Exception | None = None) -> None:
+        self.result = _found() if result is None else result  # None: no matches
+        self.searches: list[tuple[str, str]] = []
+
+    def find_store(self, zip_code: str) -> Location:
+        return STORE
+
+    def search_all(self, term: str, location_id: str) -> DealSearch:
+        self.searches.append((term, location_id))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class FakeMessages:
+    def __init__(self, *responses: SimpleNamespace) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(copy.deepcopy(kwargs))  # the loop mutates messages
+        return self.responses.pop(0)
+
+
+def _reply(stop_reason: str, *blocks: SimpleNamespace, **extra: Any) -> SimpleNamespace:
+    return SimpleNamespace(stop_reason=stop_reason, content=list(blocks), **extra)
+
+
+def text(t: str) -> SimpleNamespace:
+    return SimpleNamespace(type="text", text=t)
+
+
+def thinking() -> SimpleNamespace:
+    return SimpleNamespace(type="thinking", thinking="", signature="sig")
+
+
+def tool_use(id_: str, term: Any, name: str = "search_deals") -> SimpleNamespace:
+    return SimpleNamespace(type="tool_use", id=id_, name=name, input={"term": term})
+
+
+def _run(kroger: FakeKroger, *responses: SimpleNamespace) -> tuple[str, FakeMessages]:
+    messages = FakeMessages(*responses)
+    client = cast(anthropic.Anthropic, SimpleNamespace(messages=messages))
+    answer = run_agent(
+        "cheapest eggs?", "90024", client=client, kroger=cast(KrogerClient, kroger)
+    )
+    return answer, messages
+
+
+def _results(call: dict[str, Any]) -> list[dict[str, Any]]:
+    """The tool_result blocks of the last user message in a request."""
+    last = call["messages"][-1]
+    assert last["role"] == "user"
+    return cast(list[dict[str, Any]], last["content"])
+
+
+def test_one_tool_call_then_answer() -> None:
+    kroger = FakeKroger(_found(_deal("Eggs 12ct", "3.99", "2.99")))
+    answer, messages = _run(
+        kroger,
+        _reply("tool_use", thinking(), tool_use("t1", "eggs")),
+        _reply("end_turn", thinking(), text(" Eggs are $2.99. ")),
+    )
+    assert answer == "Eggs are $2.99."
+    assert kroger.searches == [("eggs", STORE.location_id)]
+    [result] = _results(messages.calls[1])
+    assert result["tool_use_id"] == "t1"
+    assert "is_error" not in result
+
+
+def test_every_request_has_fixed_model_limits_and_rules() -> None:
+    _, messages = _run(
+        FakeKroger(),
+        _reply("tool_use", tool_use("t1", "eggs")),
+        _reply("end_turn", text("No eggs found.")),
+    )
+    for call in messages.calls:
+        assert call["model"] == "claude-haiku-5-5"
+        assert call["max_tokens"] == 4000
+        assert call["tools"] == agent.TOOLS
+        assert "must come from a search_deals result" in call["system"]
+        assert "tool_choice" not in call  # forced tool use 400s on Opus/Sonnet 5.5
+        assert "fallbacks" not in call  # Haiku 5.5 has no server-side fallback
+
+
+def test_assistant_content_goes_back_unchanged_with_thinking() -> None:
+    first = _reply("tool_use", thinking(), text("Looking."), tool_use("t1", "eggs"))
+    _, messages = _run(FakeKroger(), first, _reply("end_turn", text("Done.")))
+    sent = messages.calls[1]["messages"]
+    assert sent[0] == {"role": "user", "content": "cheapest eggs?"}
+    assert sent[1]["role"] == "assistant"
+    assert [b.type for b in sent[1]["content"]] == ["thinking", "text", "tool_use"]
+
+
+def test_parallel_tool_calls_answered_in_one_message() -> None:
+    kroger = FakeKroger()
+    _, messages = _run(
+        kroger,
+        _reply("tool_use", tool_use("a", "eggs"), tool_use("b", "milk")),
+        _reply("end_turn", text("Done.")),
+    )
+    assert [r["tool_use_id"] for r in _results(messages.calls[1])] == ["a", "b"]
+    assert len(messages.calls[1]["messages"]) == 3  # user, assistant, one results msg
+    assert [t for t, _ in kroger.searches] == ["eggs", "milk"]
+
+
+def test_kroger_http_error_is_an_error_result() -> None:
+    request = httpx.Request("GET", "https://api.kroger.com/v1/products")
+    error = httpx.HTTPStatusError(
+        "boom", request=request, response=httpx.Response(500, request=request)
+    )
+    _, messages = _run(
+        FakeKroger(error),
+        _reply("tool_use", tool_use("t1", "eggs")),
+        _reply("end_turn", text("The store search is down.")),
+    )
+    [result] = _results(messages.calls[1])
+    assert result == {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": "Kroger search failed: HTTP 500",
+        "is_error": True,
+    }
+
+
+def test_network_error_is_an_error_result() -> None:
+    _, messages = _run(
+        FakeKroger(httpx.ConnectError("no route")),
+        _reply("tool_use", tool_use("t1", "eggs")),
+        _reply("end_turn", text("Try later.")),
+    )
+    [result] = _results(messages.calls[1])
+    assert result["is_error"] is True
+    assert result["content"] == "Kroger search failed: ConnectError"
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        (tool_use("t1", "eggs", name="buy_eggs"), "Unknown tool 'buy_eggs'"),
+        (tool_use("t1", ""), "Invalid input for search_deals: 1 error(s)"),
+        (tool_use("t1", 42), "Invalid input for search_deals: 1 error(s)"),
+    ],
+)
+def test_bad_tool_call_is_an_error_result(block: SimpleNamespace, message: str) -> None:
+    kroger = FakeKroger()
+    _, messages = _run(
+        kroger, _reply("tool_use", block), _reply("end_turn", text("Sorry."))
+    )
+    [result] = _results(messages.calls[1])
+    assert result["is_error"] is True
+    assert result["content"] == message
+    assert kroger.searches == []
+
+
+def test_stops_after_max_turns() -> None:
+    replies = [_reply("tool_use", tool_use(f"t{i}", "eggs")) for i in range(9)]
+    with pytest.raises(AgentError, match="No answer after 8 turns"):
+        _run(FakeKroger(), *replies)
+
+
+def test_refusal_raises_with_category() -> None:
+    reply = _reply("refusal", stop_details=SimpleNamespace(category="general_harms"))
+    with pytest.raises(AgentError, match=r"declined.*general_harms"):
+        _run(FakeKroger(), reply)
+
+
+@pytest.mark.parametrize(
+    ("reply", "match"),
+    [
+        (_reply("max_tokens", thinking()), "cut off at 4000 tokens"),
+        (_reply("pause_turn"), "Unexpected stop_reason 'pause_turn'"),
+        (_reply("end_turn", thinking()), "finished without an answer"),
+    ],
+)
+def test_unusable_reply_raises(reply: SimpleNamespace, match: str) -> None:
+    with pytest.raises(AgentError, match=match):
+        _run(FakeKroger(), reply)
+
+
+def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
+    deals = (
+        _deal("Eggs 12ct", "3.9", "2.5"),
+        _deal("Eggs 18ct", "5"),
+        _deal("Duck eggs", None),
+        *(_deal(f"Egg {i}", "1") for i in range(20)),
+    )
+    _, messages = _run(
+        FakeKroger(_found(*deals)),
+        _reply("tool_use", tool_use("t1", "eggs")),
+        _reply("end_turn", text("Done.")),
+    )
+    payload = json.loads(_results(messages.calls[1])[0]["content"])
+    assert payload["store"] == "Kroger Westwood"
+    assert payload["term"] == "eggs"
+    assert payload["total"] == 23
+    assert len(payload["deals"]) == agent.MAX_DEALS
+    assert payload["deals"][:3] == [
+        {
+            "description": "Eggs 12ct",
+            "regular": "$3.90",
+            "promo": "$2.50",
+            "pct_off": "35.9",
+        },
+        {
+            "description": "Eggs 18ct",
+            "regular": "$5.00",
+            "promo": None,
+            "pct_off": None,
+        },
+        {"description": "Duck eggs", "regular": None, "promo": None, "pct_off": None},
+    ]
+    assert "product_id" not in payload["deals"][0]
+
+
+def test_deal_summary_never_holds_floats() -> None:
+    summary = DealSummary.from_deal(_deal("Milk", "4.19", "3.49"))
+    assert summary.model_dump() == {
+        "description": "Milk",
+        "regular": "$4.19",
+        "promo": "$3.49",
+        "pct_off": "16.7",
+    }
+
+
+@pytest.mark.parametrize(
+    ("total", "capped"),
+    [(1000, True), (3, False), (None, False)],
+)
+def test_tool_result_passes_krogers_total_and_capped(
+    total: int | None, capped: bool
+) -> None:
+    deals = tuple(_deal(f"Coffee {i}", "9.99") for i in range(3))
+    found = DealSearch(deals=deals, total=total, capped=capped)
+    kroger = FakeKroger(found)
+    _, messages = _run(
+        kroger,
+        _reply("tool_use", tool_use("t1", "coffee")),
+        _reply("end_turn", text("Done.")),
+    )
+    payload = json.loads(_results(messages.calls[1])[0]["content"])
+    assert payload["total"] == total  # Kroger's count, not len(deals)
+    assert payload["capped"] is capped
+    assert payload["total_is_minimum"] is (total == KROGER_MAX_TOTAL)
+    assert len(payload["deals"]) == 3
+
+
+def test_system_prompt_rules_for_capped_results_and_unit_prices() -> None:
+    assert "showing top results" in agent.SYSTEM_PROMPT
+    assert "biggest discounts among the first 250 matches" in agent.SYSTEM_PROMPT
+    assert "Don't call them the first results" in agent.SYSTEM_PROMPT
+    assert '"at least <total>"' in agent.SYSTEM_PROMPT
+    assert "with its $ sign" in agent.SYSTEM_PROMPT
+    assert "`capped` is true" in agent.SYSTEM_PROMPT
+    assert "Don't compare price per unit" in agent.SYSTEM_PROMPT
+
+
+def _kroger_validation_error() -> ValidationError:
+    """A real error from parsing a Kroger reply whose product has no productId."""
+    try:
+        ProductsResponse.model_validate_json(b'{"data": [{"description": "Eggs"}]}')
+    except ValidationError as e:
+        return e
+    raise AssertionError("expected the reply to fail validation")
+
+
+def test_bad_kroger_data_is_not_reported_as_bad_input(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, messages = _run(
+        FakeKroger(_kroger_validation_error()),
+        _reply("tool_use", tool_use("t1", "eggs")),
+        _reply("end_turn", text("The store data is unavailable.")),
+    )
+    [result] = _results(messages.calls[1])
+    assert result == {
+        "type": "tool_result",
+        "tool_use_id": "t1",
+        "content": "Kroger returned data in an unexpected format.",
+        "is_error": True,
+    }
+    assert "Kroger data for 'eggs' failed validation" in caplog.text
+
+
+def test_tool_use_stop_without_a_tool_call_raises() -> None:
+    reply = _reply("tool_use", thinking(), text("Let me check."))
+    # Only one reply is scripted, so a second API call would fail with IndexError.
+    with pytest.raises(AgentError, match="called none"):
+        _run(FakeKroger(), reply)
