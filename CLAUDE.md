@@ -62,6 +62,7 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
 - `KROGER_CLIENT_ID`
 - `KROGER_CLIENT_SECRET`
 - `ANTHROPIC_API_KEY`, for `kroger-agent` only (or sign in with `ant auth login`, which the SDK picks up)
+- `KROGER_TRACE_DIR` (optional): where run traces go; default `~/.kroger-agent/traces`. Not a secret.
 
 ## Architecture
 
@@ -110,6 +111,10 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
 - `src/kroger_agent/service.py:ask(question, zip_code) -> AgentResult` is the one entry the CLI and UI share, so their error handling can't drift. Callers load `.env` first.
   - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it raises `UserError(NO_CREDENTIALS)`, because the SDK would raise a bare `TypeError` on the first request.
   - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` become a `UserError` whose text is one safe line. For API errors, `describe` gives only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.
+- `src/kroger_agent/trace.py` holds run traces. `ask(..., trace_dir=...)` appends one `RunTrace` JSON line per run, failed runs included (`error_type` = class name only), to `<trace dir>/YYYY-MM-DD.jsonl` (UTC). The default is `~/.kroger-agent/traces`, outside any repo, so running from another folder never leaves traces there. A custom `KROGER_TRACE_DIR` inside a repo isn't git-ignored.
+  - `run_agent_with_deals` takes an optional `recorder: TraceRecorder`. Per turn it stores `usage` tokens (cache tokens `None` when unreported) and `claude_ms`; per tool call the term, error, deal count, `total`/`capped`, every `"$x.xx"` sent to Claude (the eval's grounding check reads these) and `kroger_ms`. `totals.latency_ms` includes the store lookup.
+  - Fields are copied one by one, never a raw response, header, env value or exception text; `tests/test_trace.py` checks no secret reaches a file. `trace.save` logs a warning on any failure and never breaks a run.
+  - The CLI and UI pass `trace.trace_dir()`: `$KROGER_TRACE_DIR`, else `default_trace_dir()` (an empty value counts as unset). It's read on every call, because `.env` loads after import. An autouse fixture in `tests/conftest.py` sets `trace.ENABLED = False` and clears the env var, so tests write nothing unless one turns it on.
 - `src/kroger_agent/__init__.py:main` is the `kroger-agent` console script: `QUESTION --zip ZIP`, prints the answer. On `UserError` it prints the message to stderr and exits 1. `anthropic` is a runtime dependency for this.
 - `src/kroger_agent/ui.py` is the local Streamlit UI, and `kroger-agent-ui` (`ui:main`) serves it with `st.App(...).run()`. It holds no agent, Kroger or prompt logic: it calls `service.ask` and draws `AgentResult`.
   - Streamlit is in the `ui` extra for users and in the `dev` group, so `uv sync`, CI's mypy and pytest, and pip-audit cover it. The floor `>=1.58` is the first release whose `st.App` takes `on_script_error` (`st.App` itself arrived in 1.57).
