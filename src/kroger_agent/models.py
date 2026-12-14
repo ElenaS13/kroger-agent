@@ -56,9 +56,14 @@ class Product(KrogerModel):
         return next((i.price for i in self.items if i.price is not None), None)
 
 
+# Kroger's pagination.total stops here: a live "coffee" search reported exactly
+# 1000. A total at this value means "this many or more".
+KROGER_MAX_TOTAL = 1000
+
+
 class Pagination(KrogerModel):
     # Kroger also sends start and limit; only total is used, so only it is modeled.
-    total: int = Field(ge=0)  # matches Kroger reports; seen capped at 1000
+    total: int = Field(ge=0)  # matches Kroger reports, up to KROGER_MAX_TOTAL
 
 
 class Meta(KrogerModel):
@@ -111,3 +116,20 @@ class Deal(BaseModel):
     @property
     def on_sale(self) -> bool:
         return self.pct_off is not None
+
+
+class DealSearch(BaseModel):
+    """What search_all found: the deals, best first, and how complete they are."""
+
+    model_config = ConfigDict(frozen=True)
+
+    deals: tuple[Deal, ...]
+    # Kroger's meta.pagination.total from the last page read; None when Kroger
+    # sent no pagination. Kroger's own count, up to KROGER_MAX_TOTAL.
+    total: int | None = Field(ge=0)
+    capped: bool  # True when MAX_PAGES stopped the search with more matches left
+
+    @property
+    def total_is_minimum(self) -> bool:
+        """Whether Kroger's count hit its limit, so the real count may be higher."""
+        return self.total is not None and self.total >= KROGER_MAX_TOTAL
