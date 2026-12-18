@@ -175,7 +175,7 @@ def _sized_deal(items: str) -> Deal:
 
 
 @pytest.mark.parametrize(
-    ("items", "size", "per_oz"),
+    ("items", "size", "per_unit"),
     [
         # Sale price per ounce: 4.49 / 128 fl oz.
         (
@@ -190,7 +190,13 @@ def _sized_deal(items: str) -> Deal:
             Decimal("3.19") / 64,
         ),
         # Size Kroger sent but parse_size can't read: no per-ounce price.
-        ('[{"size": "12 ct", "price": {"regular": 3.19}}]', "12 ct", None),
+        ('[{"size": "1 each", "price": {"regular": 3.19}}]', "1 each", None),
+        # A count: price per item, 3.19 / 12 eggs.
+        (
+            '[{"size": "12 ct", "price": {"regular": 3.19}}]',
+            "12 ct",
+            Decimal("3.19") / 12,
+        ),
         # No size at all.
         ('[{"price": {"regular": 3.19}}]', None, None),
         # No price: size kept, no per-ounce price.
@@ -204,13 +210,13 @@ def _sized_deal(items: str) -> Deal:
     ],
 )
 def test_deal_size_and_per_ounce_price(
-    items: str, size: str | None, per_oz: Decimal | None
+    items: str, size: str | None, per_unit: Decimal | None
 ) -> None:
     deal = _sized_deal(items)
 
     assert deal.size == size
-    assert deal.per_oz == per_oz
-    assert deal.per_oz is None or isinstance(deal.per_oz, Decimal)
+    assert deal.per_unit == per_unit
+    assert deal.per_unit is None or isinstance(deal.per_unit, Decimal)
 
 
 def test_item_size_is_optional() -> None:
@@ -232,7 +238,7 @@ def test_item_size_is_optional() -> None:
         ('[{"price": {"regular": 3.19}}]', None),
     ],
 )
-def test_deal_cents_per_oz_rounds_half_up(items: str, cents: str | None) -> None:
+def test_deal_cents_per_unit_rounds_half_up(items: str, cents: str | None) -> None:
     deal = _sized_deal(items)
 
-    assert deal.cents_per_oz == (None if cents is None else Decimal(cents))
+    assert deal.cents_per_unit == (None if cents is None else Decimal(cents))

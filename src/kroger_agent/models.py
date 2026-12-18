@@ -141,23 +141,23 @@ class Deal(BaseModel):
         return self.promo if self.promo is not None else self.regular
 
     @property
-    def per_oz(self) -> Decimal | None:
+    def per_unit(self) -> Decimal | None:
         """Dollars per ounce of `quantity.unit` at price_now; None without both."""
         if self.price_now is None or self.quantity is None:
             return None
         return self.price_now / self.quantity.amount
 
     @property
-    def cents_per_oz(self) -> Decimal | None:
-        """per_oz in cents, rounded half-up to 0.01; None without per_oz.
+    def cents_per_unit(self) -> Decimal | None:
+        """per_unit in cents, rounded half-up to 0.01; None without per_unit.
 
         The one rounding of the unit price, shared by what Claude is shown and
         the structured pick, so the two always agree.
         """
-        per_oz = self.per_oz
-        if per_oz is None:
+        per_unit = self.per_unit
+        if per_unit is None:
             return None
-        return (per_oz * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return (per_unit * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 class DealSearch(BaseModel):
