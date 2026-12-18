@@ -219,3 +219,20 @@ def test_item_size_is_optional() -> None:
     )
 
     assert product.items[0].size is None
+
+
+@pytest.mark.parametrize(
+    ("items", "cents"),
+    [
+        # 2.99 / 8.9 oz = 33.5955...¢: rounds to 33.60, as Q2's pick.
+        ('[{"size": "8.9 oz", "price": {"regular": 4.49, "promo": 2.99}}]', "33.60"),
+        # 0.09 / 8 oz = 1.125¢ exactly: half-up gives 1.13 (half-even would 1.12).
+        ('[{"size": "8 oz", "price": {"regular": 0.09}}]', "1.13"),
+        # No size: no per-ounce price, so no cents either.
+        ('[{"price": {"regular": 3.19}}]', None),
+    ],
+)
+def test_deal_cents_per_oz_rounds_half_up(items: str, cents: str | None) -> None:
+    deal = _sized_deal(items)
+
+    assert deal.cents_per_oz == (None if cents is None else Decimal(cents))

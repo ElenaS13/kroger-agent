@@ -147,6 +147,18 @@ class Deal(BaseModel):
             return None
         return self.price_now / self.quantity.amount
 
+    @property
+    def cents_per_oz(self) -> Decimal | None:
+        """per_oz in cents, rounded half-up to 0.01; None without per_oz.
+
+        The one rounding of the unit price, shared by what Claude is shown and
+        the structured pick, so the two always agree.
+        """
+        per_oz = self.per_oz
+        if per_oz is None:
+            return None
+        return (per_oz * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
 
 class DealSearch(BaseModel):
     """What search_all found: the deals, best first, and how complete they are."""

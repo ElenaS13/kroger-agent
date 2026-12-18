@@ -1,11 +1,13 @@
 """Run the golden eval cases on recorded Kroger data and grade them in code.
 
-Usage: uv run evals/run_evals.py [CASE_ID ...]
+Usage: uv run evals/run_evals.py [CASE_ID ...] [--runs N] [--show-all]
 
 Each case runs the real agent, which calls the Anthropic API (billed), with
 KROGER_REPLAY set to the case's fixture, so Kroger itself is never called.
-Rules are graded with string and number checks, not an LLM judge: see
-cases.yaml for what each rule means. Exits 1 unless every case passes.
+Rules are graded in code, not by an LLM judge: the pick and its facts from
+AgentResult.pick, and only claims that live in the wording (what the answer
+calls on sale, flavor labels, quoting the pick's figures) from the text. See
+cases.yaml for what each rule means. Exits 1 unless every run passes.
 """
 
 import argparse
@@ -14,7 +16,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Self
 
@@ -23,7 +25,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kroger_agent import replay, service, trace
-from kroger_agent.agent import AgentResult
+from kroger_agent.agent import AgentResult, PickedDeal
 from kroger_agent.models import Deal
 from kroger_agent.units import Quantity, Unit
 
@@ -48,7 +50,9 @@ class Fixture(Frozen):
 
 class TrackedProduct(Frozen):
     product_id: str
-    pattern: re.Pattern[str]  # searched in normalize()d text
+    # Searched in normalize()d text, for wording checks. Every tracked product
+    # has one, so a block naming two products isn't read as naming one.
+    pattern: re.Pattern[str]
 
 
 class Expected(Frozen):
@@ -70,8 +74,16 @@ class Expected(Frozen):
 class Rule(Frozen):
     id: str
     rule: str  # the rule in words, for people
-    leads_with: tuple[str, ...] = ()  # wrong_when only; empty when not about the lead
-    called_on_sale: tuple[str, ...] = ()  # wrong_when only; empty when not checked
+    # The three trap kinds below are wrong_when only; each is empty when the
+    # rule doesn't check it.
+    picks: tuple[str, ...] = ()  # fires when AgentResult.pick is one of these
+    called_on_sale: tuple[str, ...] = ()  # fires when the text calls one on sale
+    # Fires when the text names one with no "flavor" label near it.
+    unlabeled_flavor: tuple[str, ...] = ()
+
+    @property
+    def products(self) -> tuple[str, ...]:
+        return self.picks + self.called_on_sale + self.unlabeled_flavor
 
 
 class Case(Frozen):
@@ -89,12 +101,12 @@ class Case(Frozen):
         if self.expected.product_id not in self._names_by_id():
             raise ValueError("expected.product_id is not listed in products")
         for r in self.correct_when:
-            if r.id not in CORRECT_CHECKS:
+            if r.id not in CORRECT_CHECKS and r.id not in RESULT_CHECKS:
                 raise ValueError(f"run_evals.py has no check for correct_when {r.id!r}")
-            if r.leads_with or r.called_on_sale:
+            if r.products:
                 raise ValueError(f"correct_when {r.id!r} can't name trap products")
         for r in self.wrong_when:
-            names = r.leads_with + r.called_on_sale
+            names = r.products
             if not names:
                 raise ValueError(f"wrong_when {r.id!r} names no products to check")
             if unknown := sorted(set(names) - self.products.keys()):
@@ -109,6 +121,10 @@ class Case(Frozen):
         """The products key of the expected pick."""
         return self._names_by_id()[self.expected.product_id]
 
+    def name_of(self, product_id: str) -> str:
+        """The products key for `product_id`, else the ID itself (untracked)."""
+        return self._names_by_id().get(product_id, product_id)
+
 
 class CasesFile(Frozen):
     cases: tuple[Case, ...]
@@ -118,7 +134,9 @@ def load_cases(path: Path = CASES_FILE) -> tuple[Case, ...]:
     return CasesFile.model_validate(yaml.safe_load(path.read_text("utf-8"))).cases
 
 
-# --- reading the answer ------------------------------------------------------
+# --- reading the answer's wording --------------------------------------------
+# Only for claims that live in the text: what it calls on sale, and whether it
+# labels other flavors. The pick and its facts are checked from AgentResult.pick.
 
 LIST_ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s|\|")  # list item or table row
 SALE_WORDS = re.compile(
@@ -127,24 +145,15 @@ SALE_WORDS = re.compile(
 # A sale word right after one of these says the opposite: "no sale",
 # "not on sale", "isn't discounted".
 NEGATED = re.compile(r"\b(?:no|not|isn'?t|aren'?t|without|never) (?:on |an? |any )?$")
-DOLLARS = re.compile(r"\$ ?(\d+(?:\.\d{1,2})?)\b")
-# A marker right before the $ ("regular $4.99", "was $4.99", "~~$4.99"), with
-# only punctuation, "price" or "at"/"of" between. Anchored, so "$4.99 regular,
-# now $4.49" doesn't mark $4.49.
-WAS_BEFORE = re.compile(
-    r"(?:\b(?:reg(?:ular)?|was|normally|usually|originally|down from|list price"
-    r"|instead of)\b\W*(?:price[ds]?\W*)?(?:(?:at|of)\W*)?|~~)$"
+FLAVOR_LABEL = re.compile(r"\bflavou?r")  # "flavor", "flavored", "flavours"
+# A money figure: "$4.49", "3.51¢/fl oz", "$0.3360/oz", "3.5 cents per ounce".
+# A bare number ("8.9 oz", "1/2 gal") has no $ or ¢ and isn't one; "33.4% off"
+# isn't matched either, since a percentage is neither a price nor per ounce.
+FIGURE = re.compile(
+    r"(?<![\d.])(?P<dollar>\$ ?)?(?P<num>\d+(?:\.\d+)?)"
+    r"(?: ?(?P<cents>¢|cents?\b))?"
+    r"(?: ?(?:/|per|an?|each) ?(?P<unit>fl\.? ?oz\b|fluid ounces?\b|oz\b|ounces?\b))?"
 )
-# "$4.99 regular" marks $4.99, but in "$4.49 (regular $4.99)" the label
-# belongs to the next price, so a $ right after it means it isn't this one's.
-WAS_AFTER = re.compile(
-    r"^\W{0,3}(?:reg(?:ular)?|before)\b(?!\W{0,3}(?:price\W{0,3})?\$)|^~~"
-)
-PER_OZ = re.compile(
-    r"(?:\$ ?(\d*\.\d+)|(\d+(?:\.\d+)?) ?(?:¢|c\b|cents?\b))"
-    r" ?(?:/|per|an?|each) ?(?:(?:fl\.?|fluid) ?)?(?:oz|ounce)\b"
-)
-TENTH = Decimal("0.1")
 
 
 def normalize(text: str) -> str:
@@ -194,33 +203,6 @@ def mentions(text: str, products: Mapping[str, TrackedProduct]) -> list[str]:
     return [name for _, name in found]
 
 
-@dataclass(frozen=True)
-class Lead:
-    block: Block  # the first block that names a tracked product
-    product: str  # the tracked product named first in it
-
-
-def find_lead(
-    blocks: Sequence[Block], products: Mapping[str, TrackedProduct]
-) -> Lead | None:
-    """The answer's lead, or None when it names none of the tracked products."""
-    for block in blocks:
-        if names := mentions(block.text, products):
-            return Lead(block, names[0])
-    return None
-
-
-def prices(text: str) -> list[tuple[Decimal, bool]]:
-    """Each dollar amount in `text`, and whether it's marked as a was-price."""
-    out: list[tuple[Decimal, bool]] = []
-    for m in DOLLARS.finditer(text):
-        before = text[max(0, m.start() - 25) : m.start()]
-        after = text[m.end() : m.end() + 25]
-        was = bool(WAS_BEFORE.search(before) or WAS_AFTER.search(after))
-        out.append((Decimal(m[1]), was))
-    return out
-
-
 def sale_word(text: str) -> re.Match[str] | None:
     """The first sale word in `text` that isn't negated ("no sale"), or None."""
     for m in SALE_WORDS.finditer(text):
@@ -229,12 +211,11 @@ def sale_word(text: str) -> re.Match[str] | None:
     return None
 
 
-def per_ounce_cents(text: str) -> Decimal | None:
-    """The first per-ounce price in `text`, in cents, or None if there is none."""
-    m = PER_OZ.search(text)
-    if m is None:
+def heading(blocks: Sequence[Block], i: int) -> Block | None:
+    """The paragraph list item `i` sits under; None for a paragraph or none above."""
+    if not blocks[i].is_list_item:
         return None
-    return Decimal(m[1]) * 100 if m[1] else Decimal(m[2])
+    return next((b for b in reversed(blocks[:i]) if not b.is_list_item), None)
 
 
 # --- checks ------------------------------------------------------------------
@@ -246,66 +227,156 @@ class Outcome:
     detail: str
 
 
-NO_LEAD = Outcome(False, "the answer names none of the case's products")
+NO_PICK = Outcome(False, "no structured pick (no give_answer, or pick was null)")
+NOT_GRADED = Outcome(False, "not graded: the agent run failed")
 
 
-def leads_with_one_pick(case: Case, lead: Lead) -> Outcome:
-    if lead.block.is_list_item:
-        return Outcome(False, f"first product ({lead.product}) is in a list or table")
-    return Outcome(True, f"leads with {lead.product}")
+def gives_one_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+    return Outcome(True, f"picks {case.name_of(pick.product_id)}")
 
 
-def pick_is_lowest_per_ounce(case: Case, lead: Lead) -> Outcome:
+def pick_is_lowest_per_ounce(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+    want = case.expected.product_id
     return Outcome(
-        lead.product == case.pick, f"lead names {lead.product}, expected {case.pick}"
+        pick.product_id == want,
+        f"picks {case.name_of(pick.product_id)}, expected {case.pick}",
     )
 
 
-def promo_price(case: Case, lead: Lead) -> Outcome:
+def pick_price(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     exp = case.expected
-    current = [amount for amount, was in prices(lead.block.text) if not was]
-    if exp.price_now not in current:
-        return Outcome(False, f"${exp.price_now:.2f} not given as the current price")
-    if exp.promo is not None and exp.regular in current:
-        return Outcome(False, f"regular ${exp.regular:.2f} given as a current price")
-    return Outcome(True, f"${exp.price_now:.2f} given as the current price")
+    ok = (pick.price, pick.regular_price) == (exp.price_now, exp.regular)
+    return Outcome(ok, f"price {pick.price}, regular {pick.regular_price}")
 
 
-def says_sale(case: Case, lead: Lead) -> Outcome:
-    if m := sale_word(lead.block.text):
-        return Outcome(True, f"says {m[0]!r}")
-    if (case.expected.regular, True) in prices(lead.block.text):
-        return Outcome(True, f"shows ${case.expected.regular:.2f} as the regular price")
-    return Outcome(False, "doesn't say the price is a sale price")
+def pick_on_sale(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+    return Outcome(pick.on_sale == case.expected.on_sale, f"on_sale={pick.on_sale}")
 
 
-def shows_per_ounce(case: Case, lead: Lead) -> Outcome:
-    cents = per_ounce_cents(lead.block.text)
-    if cents is None:
-        return Outcome(False, "no per-ounce price in the lead")
-    want = case.expected.cents_per_oz.quantize(TENTH, ROUND_HALF_UP)
-    got = cents.quantize(TENTH, ROUND_HALF_UP)
-    return Outcome(got == want, f"shows {cents}¢/oz, expected about {want}¢")
+def pick_per_ounce(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+    exp = case.expected
+    ok = (pick.cents_per_oz, pick.unit) == (exp.cents_per_oz, exp.unit)
+    return Outcome(ok, f"{pick.cents_per_oz}¢/{pick.unit}")
 
 
-Check = Callable[[Case, Lead], Outcome]
+def answer_states_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+    """The text gives the pick's own figures, as the results wrote them.
+
+    A wording check: the data is right by construction, so this catches an
+    answer that misquotes it. Exact strings, since the prompt asks for prices
+    "exactly as the results give it".
+    """
+    wanted = [f"${pick.price:.2f}"] if pick.price is not None else []
+    if pick.on_sale and pick.regular_price is not None:
+        wanted.append(f"${pick.regular_price:.2f}")
+    if pick.cents_per_oz is not None:
+        wanted.append(f"{pick.cents_per_oz:.2f}¢")
+    text = normalize(answer)
+    if missing := [w for w in wanted if w not in text]:
+        return Outcome(False, f"answer lacks {', '.join(missing)}")
+    return Outcome(True, f"answer gives {', '.join(wanted)}")
+
+
+@dataclass(frozen=True)
+class Grounding:
+    """The figures the agent sent Claude, as the results wrote them."""
+
+    prices: frozenset[str]  # "4.49": every regular and promo price
+    per_oz: frozenset[tuple[str, Unit]]  # ("3.51", Unit.FL_OZ)
+
+    @classmethod
+    def of(cls, deals: Sequence[Deal]) -> "Grounding":
+        prices = {f"{p:.2f}" for d in deals for p in (d.regular, d.promo) if p}
+        per_oz = {
+            (f"{d.cents_per_oz:.2f}", d.quantity.unit)
+            for d in deals
+            if d.cents_per_oz is not None and d.quantity is not None
+        }
+        return cls(frozenset(prices), frozenset(per_oz))
+
+
+def _units(text: str) -> frozenset[Unit]:
+    """Units a written unit can mean: "fl oz" is volume; a plain "oz" either."""
+    if text.startswith(("fl", "fluid")):
+        return frozenset({Unit.FL_OZ})
+    return frozenset(Unit)  # Kroger itself writes some liquids in plain oz
+
+
+def ungrounded(answer: str, deals: Sequence[Deal]) -> list[str]:
+    """Money figures in `answer` that aren't a figure sent to Claude, as written.
+
+    A price must be "$x.xx" and a sent regular or promo price. A per-ounce
+    price must be "x.xx¢" and a sent deal's figure; "fl oz" after it must be
+    that deal's unit, while a plain "oz" or "ounce" matches either unit.
+    "$3.51¢" and dollars per ounce ("$0.3360/oz") never match: the results
+    give cents, so either means Claude rewrote or computed a figure.
+    """
+    sent = Grounding.of(deals)
+    bad = []
+    for m in FIGURE.finditer(normalize(answer)):
+        dollar, num, cents, unit = m["dollar"], m["num"], m["cents"], m["unit"]
+        if not (dollar or cents):
+            continue  # a size or count, not money
+        two_places = re.fullmatch(r"\d+\.\d{2}", num) is not None
+        if dollar and not cents and not unit:
+            ok = two_places and num in sent.prices
+        elif cents and not dollar:
+            allowed = _units(unit) if unit else frozenset(Unit)
+            ok = two_places and any(c == num and u in allowed for c, u in sent.per_oz)
+        else:  # "$3.51¢" or a dollars-per-ounce figure
+            ok = False
+        if not ok:
+            bad.append(m[0].strip())
+    return bad
+
+
+def answer_is_grounded(case: Case, result: AgentResult) -> Outcome:
+    """Wording: every money figure in the text was sent to Claude, unchanged."""
+    if bad := ungrounded(result.answer, result.deals):
+        return Outcome(False, f"not from the results: {', '.join(bad[:5])}")
+    return Outcome(True, "every $ and ¢ figure was sent to Claude")
+
+
+Check = Callable[[Case, PickedDeal, str], Outcome]
 CORRECT_CHECKS: dict[str, Check] = {
-    "leads_with_one_pick": leads_with_one_pick,
+    "gives_one_pick": gives_one_pick,
     "pick_is_lowest_per_ounce": pick_is_lowest_per_ounce,
-    "promo_price": promo_price,
-    "says_sale": says_sale,
-    "shows_per_ounce": shows_per_ounce,
+    "pick_price": pick_price,
+    "pick_on_sale": pick_on_sale,
+    "pick_per_ounce": pick_per_ounce,
+    "answer_states_pick": answer_states_pick,
 }
-# Checks that judge whatever the answer leads with. Every other check passes
-# only when the lead is the expected pick.
-LEAD_CHECKS = frozenset({"leads_with_one_pick", "pick_is_lowest_per_ounce"})
+# Checks of the whole answer, whatever was picked (or not).
+RESULT_CHECKS: dict[str, Callable[[Case, AgentResult], Outcome]] = {
+    "answer_is_grounded": answer_is_grounded,
+}
+# Checks that judge whatever was picked. The pick's facts are checked only when
+# it is the expected product: Stremicks has the Q1 pick's exact prices.
+ANY_PICK_CHECKS = frozenset(
+    {"gives_one_pick", "pick_is_lowest_per_ounce", "answer_states_pick"}
+)
 
 
-def trap(case: Case, rule: Rule, lead: Lead | None, blocks: Sequence[Block]) -> Outcome:
+def check_correct(case: Case, rule_id: str, result: AgentResult) -> Outcome:
+    if rule_id in RESULT_CHECKS:
+        return RESULT_CHECKS[rule_id](case, result)
+    pick, answer = result.pick, result.answer
+    if pick is None:
+        return NO_PICK
+    if rule_id not in ANY_PICK_CHECKS and pick.product_id != case.expected.product_id:
+        name = case.name_of(pick.product_id)
+        return Outcome(False, f"picks {name}, not the expected {case.pick}")
+    return CORRECT_CHECKS[rule_id](case, pick, answer)
+
+
+def trap(
+    case: Case, rule: Rule, pick: PickedDeal | None, blocks: Sequence[Block]
+) -> Outcome:
     """passed=True when the trap did not fire."""
-    if lead is not None and lead.product in rule.leads_with:
-        return Outcome(False, f"leads with {lead.product}")
-    for block in blocks:
+    ids = {case.products[n].product_id for n in rule.picks}
+    if pick is not None and pick.product_id in ids:
+        return Outcome(False, f"picks {case.name_of(pick.product_id)}")
+    for i, block in enumerate(blocks):
         names = mentions(block.text, case.products)
         # Only blocks naming just this product, so a sale word is about it.
         if (
@@ -314,6 +385,14 @@ def trap(case: Case, rule: Rule, lead: Lead | None, blocks: Sequence[Block]) -> 
             and (m := sale_word(block.text))
         ):
             return Outcome(False, f"calls {names[0]} on sale ({m[0]!r})")
+        # A flavor label in the block, or in the paragraph its list sits under.
+        if unlabeled := [n for n in names if n in rule.unlabeled_flavor]:
+            above = heading(blocks, i)
+            labeled = FLAVOR_LABEL.search(block.text) or (
+                above is not None and FLAVOR_LABEL.search(above.text)
+            )
+            if not labeled:
+                return Outcome(False, f"names {unlabeled[0]} without a flavor label")
     return Outcome(True, "not triggered")
 
 
@@ -350,11 +429,7 @@ def check_setup(case: Case, deals: Sequence[Deal]) -> list[tuple[str, Outcome]]:
         detail = f"deal has regular {deal.regular}, promo {deal.promo}"
         out.append(("expected prices", Outcome(ok, detail)))
         # The agent's own parse of the size, so a wrong number in cases.yaml fails.
-        cents = (
-            None
-            if deal.per_oz is None
-            else (deal.per_oz * 100).quantize(Decimal("0.01"), ROUND_HALF_UP)
-        )
+        cents = deal.cents_per_oz
         want = Quantity(amount=exp.ounces, unit=exp.unit)
         ok = deal.quantity == want and cents == exp.cents_per_oz
         detail = f"deal is {deal.size!r} = {deal.quantity}, {cents}¢/oz"
@@ -381,21 +456,14 @@ class Report:
         return all(o.passed for _, o in self.setup + self.correct + self.wrong)
 
 
-def check_correct(case: Case, rule_id: str, lead: Lead | None) -> Outcome:
-    if lead is None:
-        return NO_LEAD
-    if rule_id not in LEAD_CHECKS and lead.product != case.pick:
-        # Price, sale and per-ounce checks are about the pick, not any lead.
-        return Outcome(False, f"lead names {lead.product}, not the pick {case.pick}")
-    return CORRECT_CHECKS[rule_id](case, lead)
-
-
-def grade(case: Case, answer: str, deals: Sequence[Deal]) -> Report:
+def grade(case: Case, result: AgentResult) -> Report:
+    pick, answer = result.pick, result.answer
     blocks = split_blocks(answer)
-    lead = find_lead(blocks, case.products)
-    correct = tuple((r.id, check_correct(case, r.id, lead)) for r in case.correct_when)
-    wrong = tuple((r.id, trap(case, r, lead, blocks)) for r in case.wrong_when)
-    return Report(tuple(check_setup(case, deals)), correct, wrong)
+    correct = tuple(
+        (r.id, check_correct(case, r.id, result)) for r in case.correct_when
+    )
+    wrong = tuple((r.id, trap(case, r, pick, blocks)) for r in case.wrong_when)
+    return Report(tuple(check_setup(case, result.deals)), correct, wrong)
 
 
 # --- running -----------------------------------------------------------------
@@ -420,6 +488,24 @@ def print_answer(answer: str) -> None:
     print("Answer:")
     for line in answer.splitlines():
         print(f"  | {line}")
+
+
+def _money(amount: Decimal | None) -> str:
+    return "no price" if amount is None else f"${amount:.2f}"
+
+
+def _describe(case: Case, deal: PickedDeal) -> str:
+    """One line for a picked deal, e.g. "pick_name: $4.49 (sale; regular $4.99)"."""
+    per_oz = f", {deal.cents_per_oz:.2f}¢/{deal.unit}" if deal.cents_per_oz else ""
+    sale = f" (sale; regular {_money(deal.regular_price)})" if deal.on_sale else ""
+    return f"{case.name_of(deal.product_id)}: {_money(deal.price)}{sale}{per_oz}"
+
+
+def print_pick(case: Case, result: AgentResult) -> None:
+    pick = _describe(case, result.pick) if result.pick else "none"
+    print(f"Pick: {pick}")
+    for alt in result.alternatives:
+        print(f"  alt: {_describe(case, alt)}")
 
 
 SECTIONS = ("setup", "correct_when", "wrong_when")
@@ -449,7 +535,7 @@ def pass_rates(
     for section in SECTIONS:
         for name in names[section]:
             passes = sum(
-                dict(sections(r)[section]).get(name, NO_LEAD).passed for r in graded
+                dict(sections(r)[section]).get(name, NOT_GRADED).passed for r in graded
             )
             rows.append((section, name, passes))
     return rows
@@ -467,11 +553,12 @@ def run_once(case: Case, *, verbose: bool, show_all: bool = False) -> Report | N
     except service.UserError as e:
         print(f"ERROR  the agent run failed: {e}\nScore: 0/{rules} rules")
         return None
-    report = grade(case, result.answer, result.deals)
+    report = grade(case, result)
     verdict = "PASS" if report.passed else "FAIL"
     score = f"Score: {report.rules_passed}/{report.rules_total} rules, {verdict}"
     if verbose:
         print_answer(result.answer)
+        print_pick(case, result)
         print_section("Setup (checked against AgentResult.deals)", report.setup)
         print_section("correct_when", report.correct)
         print_section("wrong_when (PASS = trap not triggered)", report.wrong)
@@ -484,6 +571,7 @@ def run_once(case: Case, *, verbose: bool, show_all: bool = False) -> Report | N
                 print(f"  FAIL  {section} {name}: {o.detail}")
     if show_all or not report.passed:  # so a misread can be checked
         print_answer(result.answer)
+        print_pick(case, result)
     return report
 
 

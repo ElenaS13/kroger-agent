@@ -8,7 +8,7 @@ from record_fixture import build_fixture
 from kroger_agent.client import KrogerClient
 from kroger_agent.replay import REPLAY_ENV
 
-# Copied from evals/fixtures/milk.json, which is too large to load in a test.
+# Two products from evals/fixtures/2-milk.json, trimmed to the fields the client reads.
 LOCATIONS = b'{"data": [{"locationId": "70300759", "name": "Ralphs Fresh Fare"}]}'
 PRODUCTS = (
     b'{"data": ['

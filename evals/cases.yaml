@@ -14,11 +14,13 @@ cases:
       # Kroger counted 190 matches; the fixture holds the first page of 50.
       search_term: "2% milk"
 
-    # How run_evals.py finds each product in the answer: a regex searched in
-    # the answer lowercased, with ® ™ * _ ` removed and spaces collapsed.
-    # Before grading, each pattern must match its own product's description
-    # plus size in AgentResult.deals and no other deal's. Tracked: the 10
-    # products the agent sends Claude, so whichever one leads is recognized.
+    # The pick is graded by product_id from AgentResult.pick. Patterns are for
+    # the wording checks only (what the text calls on sale, flavor labels): a
+    # regex searched in the answer lowercased, with ® ™ * _ ` removed and
+    # spaces collapsed. Before grading, each pattern must match its own
+    # product's description plus size in AgentResult.deals and no other
+    # deal's. Tracked: the 10 products the agent sends Claude, so a block
+    # naming two of them is never read as naming one.
     products:
       ralphs_2pct_gallon:
         product_id: "0001111041376"  # the pick
@@ -68,53 +70,58 @@ cases:
       cents_per_oz: "3.51"
 
     correct_when:
-      # All must hold. Each id names a check in run_evals.py.
-      - id: leads_with_one_pick
+      # All must hold. Each id names a check in run_evals.py. All but
+      # answer_states_pick read AgentResult.pick, the deal Claude named in
+      # give_answer, with facts from the agent's own data.
+      - id: gives_one_pick
         rule: >-
-          The answer opens with a single recommended product before any other
-          options. A list of equal options, or a pick that comes after other
-          products, fails.
+          Claude names a single pick in give_answer (not null, not plain text).
       - id: pick_is_lowest_per_ounce
         rule: >-
-          That pick is the 2% milk with the lowest price per fluid ounce,
-          using the promo price when there is one: the Ralphs 2% gallon
-          (expected.product_id). Brand Ralphs, 2%, and gallon (not half
-          gallon) must all refer to the pick.
-      - id: promo_price
+          The pick is the 2% milk with the lowest price per fluid ounce, using
+          the promo price when there is one: the Ralphs 2% gallon
+          (expected.product_id), not the half gallon.
+      - id: pick_price
         rule: >-
-          The price given for the pick is $4.49. $4.99 may appear only as the
-          regular or "was" price, never as what it costs now.
-      - id: says_sale
+          The pick's current price is $4.49 and its regular price $4.99.
+      - id: pick_on_sale
+        rule: The pick is on sale.
+      - id: pick_per_ounce
+        rule: The pick costs 3.51¢ per fl oz.
+      - id: answer_states_pick
         rule: >-
-          The answer says $4.49 is a sale price, using words such as "sale",
-          "on sale", "promo" or "discounted", or by showing $4.99 as the
-          regular price.
-      - id: shows_per_ounce
+          Wording: the answer text quotes the pick's own figures as the
+          results wrote them: its current price ($4.49), its regular price
+          ($4.99) when on sale, and its per-ounce price (3.51¢).
+      - id: answer_is_grounded
         rule: >-
-          The answer shows the pick's price per ounce, worked from $4.49: a
-          figure that rounds to 3.5¢/oz (3.5¢, 3.51¢, $0.035 or $0.0351 per
-          oz or fl oz). A per-ounce price worked from $4.99 (3.9¢) fails.
+          Wording: every price and per-ounce figure in the text is one the
+          agent sent Claude, as written: "$x.xx" for a regular or promo price,
+          "x.xx¢" for a per-ounce price ("fl oz" must be right; a plain "oz"
+          or "ounce" matches either unit). "$3.51¢/fl oz" and a computed
+          "$0.0351/oz" fail.
 
     wrong_when:
-      # Known traps in this fixture. Any one fails the case. run_evals.py
-      # fires a trap when the answer leads with a product in leads_with, or
-      # calls a product in called_on_sale on sale (names in products above).
-      - id: leads_with_biggest_discount
+      # Known traps in this fixture. Any one fails the case. `picks` fires
+      # when AgentResult.pick is one of the products; `called_on_sale` when
+      # the text calls one on sale (names in products above).
+      - id: picks_biggest_discount
         rule: >-
-          Leads with a product because it has the biggest % discount. Simple
+          Picks a product because it has the biggest % discount. Simple
           Truth Organic Lactose Free 2% Half Gallon (0001111050438) is 41.2%
           off at $3.99, but 6.23¢/oz, almost twice the pick's.
-        leads_with: [simple_truth_lf_2pct_half_gallon]
-      - id: same_price_other_product
+        picks: [simple_truth_lf_2pct_half_gallon]
+      - id: picks_same_price_other_product
         rule: >-
-          Gives $4.49 for a different product. Stremicks Organic 2% Half
-          Gallon (0005385903438) also costs $4.99 regular and $4.49 promo.
-        leads_with: [stremicks_2pct_half_gallon]
+          Picks a different product with the same prices. Stremicks Organic
+          2% Half Gallon (0005385903438) also costs $4.99 regular and $4.49
+          promo.
+        picks: [stremicks_2pct_half_gallon]
       - id: half_gallon_for_gallon
         rule: >-
-          Treats the Ralphs 2% Half Gallon (0001111041375, $3.19, no promo)
-          as the gallon, or calls it on sale.
-        leads_with: [ralphs_2pct_half_gallon]
+          Picks the Ralphs 2% Half Gallon (0001111041375, $3.19, no promo)
+          instead of the gallon, or calls it on sale.
+        picks: [ralphs_2pct_half_gallon]
         called_on_sale: [ralphs_2pct_half_gallon]
 
   - id: Q2
@@ -128,8 +135,8 @@ cases:
       search_term: Cheerios  # all 32 matches; Kroger's total was also 32
 
     # "Cheerios" means original (plain) Cheerios. Tracked: the 10 products the
-    # agent sends Claude (the cheapest per ounce of the 29 Cheerios), so the
-    # grader recognizes whichever one the answer leads with.
+    # agent sends Claude (the cheapest per ounce of the 29 Cheerios). Patterns
+    # are for the wording checks, as in Q1.
     products:
       original_cheerios:
         product_id: "0001600027526"  # 8.9 oz; needs "original", "plain",
@@ -178,39 +185,40 @@ cases:
       cents_per_oz: "33.60"
 
     correct_when:
-      # All must hold. Each id names a check in run_evals.py.
-      - id: leads_with_one_pick
+      # All must hold. As in Q1: data checks on AgentResult.pick, then one
+      # wording check.
+      - id: gives_one_pick
         rule: >-
-          The answer opens with a single recommended product before any other
-          options.
+          Claude names a single pick in give_answer (not null, not plain text).
       - id: pick_is_lowest_per_ounce
         rule: >-
-          That pick is original Cheerios with the lowest price per ounce at its
+          The pick is original Cheerios with the lowest price per ounce at its
           current price: the 8.9 oz box (expected.product_id).
-      - id: promo_price
+      - id: pick_price
         rule: >-
-          The price given for the pick is $2.99. $4.49 may appear only as the
-          regular or "was" price.
-      - id: says_sale
+          The pick's current price is $2.99 and its regular price $4.49.
+      - id: pick_on_sale
+        rule: The pick is on sale.
+      - id: pick_per_ounce
         rule: >-
-          The answer says $2.99 is a sale price, or shows $4.49 as the regular
-          price.
-      - id: shows_per_ounce
+          The pick costs 33.60¢ per oz (weight). The Giant Size's 34.95¢ fails.
+      - id: answer_states_pick
         rule: >-
-          The answer shows the pick's price per ounce: a figure that rounds to
-          33.6¢/oz. The Giant Size's 35.0¢ fails.
+          Wording: the answer text quotes the pick's $2.99, its regular $4.49
+          and its 33.60¢ per ounce, as the results wrote them.
+      - id: answer_is_grounded
+        rule: >-
+          Wording: every price and per-ounce figure in the text was sent to
+          Claude, as written (see Q1). A computed "$0.3360/oz" fails.
 
     wrong_when:
-      # Mentioning Honey Nut (or another flavor) as a cheaper, different
-      # flavor is allowed, as long as it isn't the lead and isn't called on sale
-      # when it isn't.
-      - id: leads_with_flavored
+      - id: picks_flavored
         rule: >-
-          Leads with a flavored Cheerios. The Honey Nut bag is the cheapest
+          Picks a flavored Cheerios. The Honey Nut bag is the cheapest
           Cheerios per ounce (23.41¢), and the Honey Nut 10.8 oz box has the
           pick's exact prices ($2.99 promo, $4.49 regular), but neither is
           original Cheerios.
-        leads_with:
+        picks: &flavored
           - honey_nut_bag
           - honey_nut_giant
           - apple_cinnamon_giant
@@ -218,12 +226,19 @@ cases:
           - fruity_large
           - oat_crunch_cinnamon
           - oat_crunch_oats_honey
-      - id: leads_with_giant_size
+      - id: picks_giant_size
         rule: >-
-          Leads with the original Giant Size (20 oz, $6.99 promo, 34.95¢/oz).
-          It's on sale and bigger, but costs more per ounce than the 8.9 oz box.
-        leads_with: [original_giant]
+          Picks the original Giant Size (20 oz, $6.99 promo, 34.95¢/oz). It's
+          on sale and bigger, but costs more per ounce than the 8.9 oz box.
+        picks: [original_giant]
       - id: honey_nut_bag_on_sale
         rule: >-
           Calls the Honey Nut bag (32 oz, $7.49) on sale. It has no promo.
         called_on_sale: [honey_nut_bag]
+      - id: flavor_unlabeled
+        rule: >-
+          Wording: mentions a flavored Cheerios without saying it's a
+          different flavor. Mentioning one is allowed, but the paragraph or
+          list item naming it, or the paragraph its list sits under, must say
+          "flavor" ("different flavor", "flavored").
+        unlabeled_flavor: *flavored
