@@ -16,7 +16,7 @@ import pytest
 from pydantic import ValidationError
 
 from kroger_agent import agent
-from kroger_agent.agent import AgentError, DealSummary, run_agent
+from kroger_agent.agent import AgentError, DealSummary, PickedDeal, run_agent
 from kroger_agent.client import KrogerClient
 from kroger_agent.models import (
     KROGER_MAX_TOTAL,
@@ -25,7 +25,7 @@ from kroger_agent.models import (
     Location,
     ProductsResponse,
 )
-from kroger_agent.units import parse_size
+from kroger_agent.units import Unit, parse_size
 
 STORE = Location.model_validate({"locationId": "01400943", "name": "Kroger Westwood"})
 
@@ -271,6 +271,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
     assert len(payload["deals"]) == agent.MAX_DEALS
     assert payload["deals"][:3] == [
         {
+            "ref": "p1",
             "description": "Eggs 12ct",
             "regular": "$3.90",
             "promo": "$2.50",
@@ -279,6 +280,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "price_per_oz": None,
         },
         {
+            "ref": "p2",
             "description": "Eggs 18ct",
             "regular": "$5.00",
             "promo": None,
@@ -287,6 +289,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "price_per_oz": None,
         },
         {
+            "ref": "p3",
             "description": "Duck eggs",
             "regular": None,
             "promo": None,
@@ -339,6 +342,8 @@ def test_system_prompt_rules_for_capped_results_and_unit_prices() -> None:
     assert "Don't call them the first results" in agent.SYSTEM_PROMPT
     assert '"at least <total>"' in agent.SYSTEM_PROMPT
     assert "with its $ sign" in agent.SYSTEM_PROMPT
+    assert "never convert it to dollars, never put a $" in agent.SYSTEM_PROMPT
+    assert "never add a per-ounce figure of your own" in agent.SYSTEM_PROMPT
     assert "`capped` is true" in agent.SYSTEM_PROMPT
     assert "Lead with one pick" in agent.SYSTEM_PROMPT
     assert (
@@ -509,3 +514,173 @@ def test_no_search_means_no_deals_and_run_agent_still_returns_text() -> None:
     assert _run_with_deals(FakeKroger(), reply).deals == ()
     answer, _ = _run(FakeKroger(), _reply("end_turn", text("Hi.")))
     assert answer == "Hi."
+
+
+def give_answer(
+    id_: str, answer: str, pick: str | None, alternatives: list[str] | None = None
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        type="tool_use",
+        id=id_,
+        name=agent.ANSWER_TOOL,
+        input={"answer": answer, "pick": pick, "alternatives": alternatives or []},
+    )
+
+
+MILK = (
+    _deal("Milk Gallon", "4.99", "4.49", "1 gal"),  # p1, 3.51¢/fl oz
+    _deal("Milk Half Gallon", "3.19", None, "1/2 gal"),  # p2, 4.98¢/fl oz
+    _deal("Milk 12ct", "9.99"),  # p3, no per-ounce price
+)
+
+
+def _milk_run(*responses: SimpleNamespace) -> tuple[agent.AgentResult, FakeMessages]:
+    messages = FakeMessages(*responses)
+    client = cast(anthropic.Anthropic, SimpleNamespace(messages=messages))
+    result = agent.run_agent_with_deals(
+        "milk",
+        "90024",
+        client=client,
+        kroger=cast(KrogerClient, FakeKroger(_found(*MILK))),
+    )
+    return result, messages
+
+
+def test_give_answer_returns_the_pick_as_data_from_the_deals_sent() -> None:
+    result, messages = _milk_run(
+        _reply("tool_use", tool_use("t1", "milk")),
+        _reply(
+            "tool_use",
+            thinking(),
+            give_answer("t2", " Get the gallon. ", "p1", ["p3", "p2"]),
+        ),
+    )
+    assert result.answer == "Get the gallon."
+    assert result.pick == PickedDeal(
+        product_id="Milk Gallon",
+        description="Milk Gallon",
+        size="1 gal",
+        price=Decimal("4.49"),
+        regular_price=Decimal("4.99"),
+        on_sale=True,
+        cents_per_oz=Decimal("3.51"),
+        unit=Unit.FL_OZ,
+    )
+    assert [a.product_id for a in result.alternatives] == [
+        "Milk 12ct",
+        "Milk Half Gallon",
+    ]
+    unpriced_per_oz = result.alternatives[0]
+    assert (unpriced_per_oz.cents_per_oz, unpriced_per_oz.unit) == (None, None)
+    half = result.alternatives[1]
+    assert (half.price, half.regular_price, half.on_sale) == (
+        Decimal("3.19"),
+        Decimal("3.19"),
+        False,
+    )
+    assert len(messages.calls) == 2  # no tool_result is sent for give_answer
+
+
+def test_refs_are_sent_and_kept_across_searches() -> None:
+    both = _deal("Latte 4pk", "6.00", "4.50")
+    kroger = FakeKrogerByTerm(
+        {
+            "coffee": _found(_deal("Beans 12oz", "10.00", "8.00"), both),
+            "latte": _found(both, _deal("Cold Brew", "4.00")),
+        }
+    )
+    messages = FakeMessages(
+        _reply("tool_use", tool_use("a", "coffee")),
+        _reply("tool_use", tool_use("b", "latte")),
+        _reply("tool_use", give_answer("c", "Cold brew.", "p3")),
+    )
+    client = cast(anthropic.Anthropic, SimpleNamespace(messages=messages))
+    result = agent.run_agent_with_deals(
+        "coffee", "45202", client=client, kroger=cast(KrogerClient, kroger)
+    )
+    first = json.loads(_results(messages.calls[1])[0]["content"])["deals"]
+    second = json.loads(_results(messages.calls[2])[0]["content"])["deals"]
+    # rank_for_term puts the better match first; the latte keeps its first ref.
+    assert {d["description"]: d["ref"] for d in first + second} == {
+        "Beans 12oz": "p1",
+        "Latte 4pk": "p2",
+        "Cold Brew": "p3",
+    }
+    assert result.pick is not None
+    assert result.pick.description == "Cold Brew"
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (give_answer("x", "Gallon.", "p9"), "Unknown ref(s) p9"),
+        (give_answer("x", "Gallon.", "p1", ["p4", "p2"]), "Unknown ref(s) p4"),
+        (give_answer("x", "Gallon.", "p1", ["p1"]), "A ref appears twice"),
+        (give_answer("x", "Gallon.", None, ["p2", "p2"]), "A ref appears twice"),
+        (give_answer("x", "   ", "p1"), "Invalid input for give_answer"),
+        (
+            SimpleNamespace(
+                type="tool_use", id="x", name="give_answer", input={"answer": "Hi"}
+            ),
+            "Invalid input for give_answer",
+        ),
+    ],
+)
+def test_bad_give_answer_is_an_error_result_and_claude_can_retry(
+    call: SimpleNamespace, message: str
+) -> None:
+    result, messages = _milk_run(
+        _reply("tool_use", tool_use("t1", "milk")),
+        _reply("tool_use", call),
+        _reply("tool_use", give_answer("t3", "Gallon.", "p1")),
+    )
+    (error,) = _results(messages.calls[2])
+    assert error["tool_use_id"] == "x"
+    assert error["is_error"] is True
+    assert error["content"].startswith(message)
+    assert result.pick is not None
+    assert result.pick.product_id == "Milk Gallon"
+
+
+def test_give_answer_with_a_search_in_the_same_turn_is_refused() -> None:
+    result, messages = _milk_run(
+        _reply("tool_use", tool_use("t1", "milk"), give_answer("t2", "Gallon.", "p1")),
+        _reply("tool_use", give_answer("t3", "Gallon.", "p1")),
+    )
+    search, early = _results(messages.calls[1])
+    assert "is_error" not in search
+    assert early["is_error"] is True
+    assert early["content"] == "Call give_answer alone, after your searches."
+    assert result.answer == "Gallon."
+
+
+def test_give_answer_without_a_pick() -> None:
+    result, _ = _milk_run(
+        _reply("tool_use", tool_use("t1", "milk")),
+        _reply("tool_use", give_answer("t2", "No oat milk here.", None)),
+    )
+    assert (result.pick, result.alternatives) == (None, ())
+    assert [d.product_id for d in result.deals] == [
+        "Milk Gallon",
+        "Milk 12ct",  # best_first: sale, then priced by description
+        "Milk Half Gallon",
+    ]
+
+
+def test_plain_text_answer_has_no_pick() -> None:
+    result, _ = _milk_run(
+        _reply("tool_use", tool_use("t1", "milk")),
+        _reply("end_turn", text("Get the gallon.")),
+    )
+    assert result.answer == "Get the gallon."
+    assert (result.pick, result.alternatives) == (None, ())
+
+
+def test_give_answer_tool_is_strict_and_the_prompt_asks_for_it() -> None:
+    (tool,) = [t for t in agent.TOOLS if t["name"] == agent.ANSWER_TOOL]
+    assert tool.get("strict") is True
+    schema = cast(dict[str, Any], tool["input_schema"])
+    assert schema["required"] == ["answer", "pick", "alternatives"]
+    assert schema["additionalProperties"] is False
+    assert "call give_answer once, on its own" in agent.SYSTEM_PROMPT
+    assert "Refs are only for give_answer: never write them" in agent.SYSTEM_PROMPT
