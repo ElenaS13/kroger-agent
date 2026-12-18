@@ -9,6 +9,7 @@ from typing import NamedTuple, Self
 import httpx
 from dotenv import load_dotenv
 
+from kroger_agent import replay
 from kroger_agent.models import (
     Deal,
     DealSearch,
@@ -47,10 +48,20 @@ class KrogerClient:
     from KROGER_CLIENT_ID/SECRET in the environment; importing this module does
     not load .env, entry points call load_dotenv(). `clock` must be monotonic
     seconds; tests pass a fake one to simulate expiry without waiting.
+
+    With KROGER_REPLAY set to a recorded fixture, /locations and /products are
+    answered from that file: no network call and no token request.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._http = httpx.Client(base_url=BASE)
+        path = replay.replay_path()  # read here, not on import: .env loads later
+        self._replaying = path is not None
+        if path is None:
+            self._http = httpx.Client(base_url=BASE)
+        else:
+            log.warning("Replay mode: Kroger replies come from %s", path)
+            transport = replay.transport(replay.load(path))
+            self._http = httpx.Client(base_url=BASE, transport=transport)
         self._clock = clock
         self._cached: _CachedToken | None = None  # None until the first token
 
@@ -82,6 +93,10 @@ class KrogerClient:
 
     def _get(self, path: str, params: dict[str, str | int]) -> httpx.Response:
         """GET with the app token; on a 401, get a new token and retry once."""
+        if self._replaying:  # the fixture needs no token, so none is requested
+            r = self._http.get(path, params=params)
+            r.raise_for_status()
+            return r
         r = self._http.get(path, headers=_auth_headers(self.get_token()), params=params)
         if r.status_code == httpx.codes.UNAUTHORIZED:
             self._cached = None

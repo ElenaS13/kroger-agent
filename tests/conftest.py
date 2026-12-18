@@ -7,13 +7,19 @@ credentials exported in the shell are overridden here.
 
 import pytest
 
-from kroger_agent import trace
+from kroger_agent import replay, trace
 
 
 @pytest.fixture(autouse=True)
 def fake_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KROGER_CLIENT_ID", "test-id")
     monkeypatch.setenv("KROGER_CLIENT_SECRET", "test-secret")
+
+
+@pytest.fixture(autouse=True)
+def live_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A KROGER_REPLAY in the shell must not bypass the tests' respx mocks."""
+    monkeypatch.delenv(replay.REPLAY_ENV, raising=False)
 
 
 @pytest.fixture(autouse=True)

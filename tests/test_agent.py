@@ -25,11 +25,14 @@ from kroger_agent.models import (
     Location,
     ProductsResponse,
 )
+from kroger_agent.units import parse_size
 
 STORE = Location.model_validate({"locationId": "01400943", "name": "Kroger Westwood"})
 
 
-def _deal(desc: str, regular: str | None, promo: str | None = None) -> Deal:
+def _deal(
+    desc: str, regular: str | None, promo: str | None = None, size: str | None = None
+) -> Deal:
     pct = None
     if regular is not None and promo is not None:
         pct = ((Decimal(regular) - Decimal(promo)) / Decimal(regular) * 100).quantize(
@@ -41,6 +44,8 @@ def _deal(desc: str, regular: str | None, promo: str | None = None) -> Deal:
         regular=Decimal(regular) if regular is not None else None,
         promo=Decimal(promo) if promo is not None else None,
         pct_off=pct,
+        size=size,
+        quantity=parse_size(size) if size else None,
     )
 
 
@@ -270,25 +275,38 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "regular": "$3.90",
             "promo": "$2.50",
             "pct_off": "35.9",
+            "size": None,
+            "price_per_oz": None,
         },
         {
             "description": "Eggs 18ct",
             "regular": "$5.00",
             "promo": None,
             "pct_off": None,
+            "size": None,
+            "price_per_oz": None,
         },
-        {"description": "Duck eggs", "regular": None, "promo": None, "pct_off": None},
+        {
+            "description": "Duck eggs",
+            "regular": None,
+            "promo": None,
+            "pct_off": None,
+            "size": None,
+            "price_per_oz": None,
+        },
     ]
     assert "product_id" not in payload["deals"][0]
 
 
 def test_deal_summary_never_holds_floats() -> None:
-    summary = DealSummary.from_deal(_deal("Milk", "4.19", "3.49"))
+    summary = DealSummary.from_deal(_deal("Milk", "4.19", "3.49", "1/2 gal"))
     assert summary.model_dump() == {
         "description": "Milk",
         "regular": "$4.19",
         "promo": "$3.49",
         "pct_off": "16.7",
+        "size": "1/2 gal",
+        "price_per_oz": "5.45¢/fl oz",  # sale price: 3.49 / 64 fl oz
     }
 
 
@@ -316,12 +334,66 @@ def test_tool_result_passes_krogers_total_and_capped(
 
 def test_system_prompt_rules_for_capped_results_and_unit_prices() -> None:
     assert "showing top results" in agent.SYSTEM_PROMPT
-    assert "biggest discounts among the first 250 matches" in agent.SYSTEM_PROMPT
+    assert "lowest price per ounce among the" in agent.SYSTEM_PROMPT
+    assert "first 250 matches searched" in agent.SYSTEM_PROMPT
     assert "Don't call them the first results" in agent.SYSTEM_PROMPT
     assert '"at least <total>"' in agent.SYSTEM_PROMPT
     assert "with its $ sign" in agent.SYSTEM_PROMPT
     assert "`capped` is true" in agent.SYSTEM_PROMPT
-    assert "Don't compare price per unit" in agent.SYSTEM_PROMPT
+    assert "Lead with one pick" in agent.SYSTEM_PROMPT
+    assert "lowest `price_per_oz`" in agent.SYSTEM_PROMPT
+    assert "A big discount alone doesn't make a product the pick" in agent.SYSTEM_PROMPT
+    assert "only between deals with the same unit" in agent.SYSTEM_PROMPT
+    assert "never work out a per-unit price yourself" in agent.SYSTEM_PROMPT
+
+
+def test_rank_for_term_prefers_relevance_then_lowest_per_ounce() -> None:
+    deals = (
+        _deal("Organic Lactose Free 2% Milk", "6.79", "3.99", "1/2 gal"),  # 41% off
+        _deal("Whole Milk Gallon", "4.99", "4.49", "1 gal"),  # cheap, not 2%
+        _deal("2% Milk Gallon", "4.99", "4.49", "1 gal"),
+        _deal("2% Milk Half Gallon", "3.19", None, "1/2 gal"),
+        _deal("2% Milk Mystery Size", "0.99", None, None),
+        _deal("2% Milk Unpriced", None, None, "1 gal"),
+    )
+
+    ranked = [d.description for d in agent.rank_for_term(deals, "2% milk")]
+
+    assert ranked == [
+        "2% Milk Gallon",  # 3.51¢/fl oz
+        "2% Milk Half Gallon",  # 4.98¢
+        "Organic Lactose Free 2% Milk",  # 6.23¢, despite the biggest discount
+        "2% Milk Mystery Size",  # no size: no per-ounce price
+        "2% Milk Unpriced",
+        "Whole Milk Gallon",  # matches one word of two
+    ]
+
+
+def test_rank_for_term_matches_plurals_and_keeps_order_on_ties() -> None:
+    deals = (_deal("Large Egg", "3"), _deal("Duck Eggs", "9"), _deal("Bread", "2"))
+
+    ranked = [d.description for d in agent.rank_for_term(deals, "eggs")]
+
+    assert ranked == ["Large Egg", "Duck Eggs", "Bread"]
+
+
+def test_tool_result_sends_lowest_per_ounce_not_biggest_discount() -> None:
+    discounted = [
+        _deal(f"Fancy 2% Milk {i}", "9.99", "3.99", "1/2 gal") for i in range(12)
+    ]
+    gallon = _deal("Store 2% Milk Gallon", "4.99", "4.49", "1 gal")
+    _, messages = _run(
+        FakeKroger(_found(*discounted, gallon)),  # best_first order: gallon last
+        _reply("tool_use", tool_use("t1", "2% milk")),
+        _reply("end_turn", text("Done.")),
+    )
+
+    sent = json.loads(_results(messages.calls[1])[0]["content"])["deals"]
+
+    assert len(sent) == agent.MAX_DEALS
+    assert sent[0]["description"] == "Store 2% Milk Gallon"
+    assert sent[0]["size"] == "1 gal"
+    assert sent[0]["price_per_oz"] == "3.51¢/fl oz"
 
 
 def _kroger_validation_error() -> ValidationError:
