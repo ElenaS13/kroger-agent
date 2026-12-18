@@ -4,6 +4,7 @@ import argparse
 from decimal import Decimal
 
 import pytest
+import run_evals
 from run_evals import (
     Case,
     Report,
@@ -13,8 +14,10 @@ from run_evals import (
     pass_rates,
     positive_int,
     prices,
+    run_once,
 )
 
+from kroger_agent.agent import AgentResult
 from kroger_agent.models import Deal
 from kroger_agent.units import parse_size
 
@@ -39,7 +42,7 @@ def deal(
     )
 
 
-# Descriptions and prices copied from evals/fixtures/milk.json.
+# Descriptions and prices copied from evals/fixtures/2-milk.json.
 DEALS = (
     deal(
         "0001111041376", "Ralphs® 2% Reduced Fat Milk Gallon", "4.99", "4.49", "1 gal"
@@ -63,9 +66,9 @@ DEALS = (
         "4.59",
         "3.99",
     ),
-    deal("0001111040119", "Ralphs® Vitamin D Whole Milk Gallon", "4.99", "4.49"),
-    deal("0001111041906", "Ralphs® 1% Lowfat Milk Gallon", "4.99", "4.49"),
-    deal("0001111042317", "Ralphs® Skim Milk Gallon", "4.99", "4.49"),
+    # Same description, different sizes: only the size tells them apart.
+    deal("0007039910520", "Alta Dena 2% Reduced Fat Milk", "5.49", "4.99", "1 gal"),
+    deal("0007039910510", "Alta Dena 2% Reduced Fat Milk", "3.69", "3.50", "1/2 gal"),
 )
 
 GOOD = """\
@@ -98,7 +101,7 @@ def test_good_answer_passes_every_rule(q1: Case) -> None:
 
     assert failed(report) == set()
     assert report.passed
-    assert report.rules_passed == report.rules_total == 9
+    assert report.rules_passed == report.rules_total == 8
 
 
 def test_leading_with_biggest_discount_fails(q1: Case) -> None:
@@ -149,12 +152,26 @@ def test_regular_price_as_current_and_per_ounce_from_it_fail(q1: Case) -> None:
     assert failed(grade(q1, answer, DEALS)) == {"promo_price", "shows_per_ounce"}
 
 
-def test_tied_non_2_percent_gallon_fires_trap(q1: Case) -> None:
-    answer = "Ralphs Vitamin D Whole Milk Gallon, $4.49 on sale (reg. $4.99), 3.5¢/oz."
+def test_leading_with_alta_dena_gallon_is_recognized(q1: Case) -> None:
+    # The second-cheapest gallon: if it weren't tracked, the grader would take
+    # the Ralphs gallon named later as the lead and pass this answer.
+    answer = (
+        "Alta Dena 2% Reduced Fat Milk, 1 gal: $4.99 on sale, 3.90¢/fl oz.\n\n"
+        "Ralphs 2% Reduced Fat Milk Gallon is $4.49 on sale, 3.51¢/fl oz."
+    )
 
-    failures = failed(grade(q1, answer, DEALS))
-    assert "tied_price_not_2_percent" in failures
-    assert "pick_is_lowest_per_ounce" in failures
+    report = grade(q1, answer, DEALS)
+
+    assert dict(report.correct)["pick_is_lowest_per_ounce"].detail == (
+        "lead names alta_dena_gallon, expected ralphs_2pct_gallon"
+    )
+
+
+def test_setup_tells_same_description_apart_by_size(q1: Case) -> None:
+    results = dict(check_setup(q1, DEALS))
+
+    assert results["alta_dena_gallon"].detail.endswith("pattern matches only it")
+    assert results["alta_dena_half_gallon"].detail.endswith("pattern matches only it")
 
 
 def test_half_gallon_with_no_sale_does_not_fire_trap(q1: Case) -> None:
@@ -445,3 +462,21 @@ def test_pass_rates_with_every_run_failed_has_no_setup_rows(q1: Case) -> None:
 def test_runs_must_be_positive(text: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):
         positive_int(text)
+
+
+@pytest.mark.parametrize(("show_all", "printed"), [(False, False), (True, True)])
+def test_passing_answer_prints_only_with_show_all(
+    q1: Case,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    show_all: bool,
+    printed: bool,
+) -> None:
+    result = AgentResult(answer=GOOD, deals=DEALS)
+    monkeypatch.setattr(run_evals, "run_case", lambda case: result)
+
+    report = run_once(q1, verbose=False, show_all=show_all)
+
+    assert report is not None
+    assert report.passed
+    assert ("Best pick: Ralphs" in capsys.readouterr().out) is printed

@@ -317,14 +317,19 @@ def trap(case: Case, rule: Rule, lead: Lead | None, blocks: Sequence[Block]) -> 
     return Outcome(True, "not triggered")
 
 
+def _listing(deal: Deal) -> str:
+    """A deal's description and size, normalize()d, for pattern checks."""
+    return normalize(f"{deal.description} {deal.size or ''}")
+
+
 def check_setup(case: Case, deals: Sequence[Deal]) -> list[tuple[str, Outcome]]:
     """Checks the case's products and prices against the deals sent to Claude."""
     by_id = {d.product_id: d for d in deals}
     out: list[tuple[str, Outcome]] = []
     for name, p in case.products.items():
-        matched = [
-            d.product_id for d in deals if p.pattern.search(normalize(d.description))
-        ]
+        # With the size: some products differ only by size ("Alta Dena 2%
+        # Reduced Fat Milk" is both a gallon and a half gallon).
+        matched = [d.product_id for d in deals if p.pattern.search(_listing(d))]
         if p.product_id in by_id:
             ok = matched == [p.product_id]
             detail = "pattern matches only it" if ok else f"pattern matches {matched}"
@@ -450,8 +455,12 @@ def pass_rates(
     return rows
 
 
-def run_once(case: Case, *, verbose: bool) -> Report | None:
-    """Run and grade `case` once; None when the agent run failed."""
+def run_once(case: Case, *, verbose: bool, show_all: bool = False) -> Report | None:
+    """Run and grade `case` once; None when the agent run failed.
+
+    verbose: every check and the answer. Otherwise the score, failed checks,
+    and the answer when the run failed or `show_all` is set.
+    """
     rules = len(case.correct_when) + len(case.wrong_when)
     try:
         result = run_case(case)
@@ -473,7 +482,7 @@ def run_once(case: Case, *, verbose: bool) -> Report | None:
         for name, o in results:
             if not o.passed:
                 print(f"  FAIL  {section} {name}: {o.detail}")
-    if not report.passed:  # so a misread can be checked against the text
+    if show_all or not report.passed:  # so a misread can be checked
         print_answer(result.answer)
     return report
 
@@ -504,6 +513,11 @@ def main() -> None:
         metavar="N",
         help="run each case N times and report each rule's pass rate",
     )
+    parser.add_argument(
+        "--show-all",
+        action="store_true",
+        help="with --runs, print every answer, not just failed runs'",
+    )
     args = parser.parse_args()
 
     cases = load_cases()
@@ -520,7 +534,8 @@ def main() -> None:
         for i in range(args.runs):
             if args.runs > 1:
                 print(f"-- run {i + 1}/{args.runs} --")
-            reports.append(run_once(case, verbose=args.runs == 1))
+            verbose = args.runs == 1
+            reports.append(run_once(case, verbose=verbose, show_all=args.show_all))
         if args.runs > 1:
             print_rates(case, reports)
         rules_total += rules * args.runs

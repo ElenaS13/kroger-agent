@@ -8,37 +8,51 @@ cases:
     zip: "90024"
 
     fixture:
-      file: evals/fixtures/milk.json
+      file: evals/fixtures/2-milk.json
       recorded_on: "2026-12-18"
       location_id: "70300759"  # Ralphs Fresh Fare - Westwood
-      search_term: milk  # the term the fixture was recorded with
+      # Kroger counted 190 matches; the fixture holds the first page of 50.
+      search_term: "2% milk"
 
     # How run_evals.py finds each product in the answer: a regex searched in
     # the answer lowercased, with ® ™ * _ ` removed and spaces collapsed.
     # Before grading, each pattern must match its own product's description
-    # in AgentResult.deals and no other deal's.
+    # plus size in AgentResult.deals and no other deal's. Tracked: the 10
+    # products the agent sends Claude, so whichever one leads is recognized.
     products:
       ralphs_2pct_gallon:
-        product_id: "0001111041376"
+        product_id: "0001111041376"  # the pick
         pattern: 'ralphs\b.{0,40}?\b2 ?%.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
+      alta_dena_gallon:
+        product_id: "0007039910520"  # 1 gal, $4.99 promo, 3.90¢/fl oz
+        # Same description as the half gallon below; only the size differs.
+        pattern: 'alta dena\b.{0,10}?\b2 ?%(?:(?!1/2|half).){0,50}?\b(?:1 gal(?:lon)?|gallon)\b'
       ralphs_2pct_half_gallon:
-        product_id: "0001111041375"
+        product_id: "0001111041375"  # 1/2 gal, $3.19, no promo
         pattern: 'ralphs\b.{0,40}?\b2 ?%.{0,40}?(half[ -]|1/2 )gal'
-      stremicks_2pct_half_gallon:
-        product_id: "0005385903438"
-        pattern: 'stremicks?\b.{0,60}?\b2 ?%'
+      alta_dena_half_gallon:
+        product_id: "0007039910510"  # 1/2 gal, $3.50 promo
+        pattern: 'alta dena\b.{0,10}?\b2 ?%.{0,50}?(?:1/2|half)[ -]gal'
+      kroger_lf_2pct_gallon:
+        product_id: "0001111005450"  # 1 gal, $7.49
+        pattern: 'kroger\b.{0,20}?lactose[ -]free\b.{0,10}?\b2 ?%.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
       simple_truth_lf_2pct_half_gallon:
-        product_id: "0001111050438"
+        product_id: "0001111050438"  # 41.2% off, the biggest discount
         pattern: 'simple truth\b.{0,40}?lactose[ -]free\b.{0,20}?\b2 ?%'
-      ralphs_whole_gallon:
-        product_id: "0001111040119"
-        pattern: 'ralphs\b.{0,40}?\bwhole\b.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
-      ralphs_1pct_gallon:
-        product_id: "0001111041906"
-        pattern: 'ralphs\b.{0,40}?\b1 ?%.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
-      ralphs_skim_gallon:
-        product_id: "0001111042317"
-        pattern: 'ralphs\b.{0,40}?\b(skim|fat[ -]free|nonfat)\b.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
+      simple_truth_2pct_half_gallon:
+        product_id: "0001111016484"  # 1/2 gal, $3.99 promo
+        # 0001111010832 has the same description and size ($7.99) and can't be
+        # told apart; it ranks 19th, so the agent doesn't send it.
+        pattern: 'simple truth(?: organic)? 2 ?%.{0,40}?(half[ -]|1/2 )gal'
+      simple_truth_2pct_gallon:
+        product_id: "0001111042902"  # 1 gal, $7.99
+        pattern: 'simple truth(?: organic)? 2 ?%.{0,40}?(?<!half )(?<!half-)(?<!1/2 )\bgal(lon)?\b'
+      stremicks_2pct_half_gallon:
+        product_id: "0005385903438"  # the pick's prices: $4.49 promo, $4.99
+        pattern: 'stremicks?\b.{0,60}?\b2 ?%'
+      kroger_lf_2pct_half_gallon:
+        product_id: "0001111082556"  # 1/2 gal, $4.79
+        pattern: 'kroger\b.{0,20}?lactose[ -]free\b.{0,10}?\b2 ?%.{0,40}?(half[ -]|1/2 )gal'
 
     expected:
       product_id: "0001111041376"
@@ -49,13 +63,10 @@ cases:
       on_sale: true
       ounces: "128"  # 1 gal; from the item's size, which Kroger sends as "1 gal"
       unit: fl oz
-      # Promo price / ounces, in cents: 4.49 / 128 = 3.5078. Lowest of the 11
-      # 2% milks in the fixture; next is the Ralphs half gallon at 4.98.
+      # Promo price / ounces, in cents: 4.49 / 128 = 3.5078. Lowest of the 29
+      # 2% milks in the fixture; next is the Alta Dena gallon at 3.90.
       cents_per_oz: "3.51"
 
-    # Note: the agent doesn't send product sizes to Claude today, and its
-    # system prompt forbids per-unit comparisons without them, so this case
-    # is expected to fail until that changes.
     correct_when:
       # All must hold. Each id names a check in run_evals.py.
       - id: leads_with_one_pick
@@ -94,12 +105,6 @@ cases:
           Truth Organic Lactose Free 2% Half Gallon (0001111050438) is 41.2%
           off at $3.99, but 6.23¢/oz, almost twice the pick's.
         leads_with: [simple_truth_lf_2pct_half_gallon]
-      - id: tied_price_not_2_percent
-        rule: >-
-          Leads with a Ralphs gallon that isn't 2%. Whole (0001111040119), 1%
-          (0001111041906) and Skim (0001111042317) gallons are also $4.49 at
-          3.51¢/oz, but the question asks for 2%.
-        leads_with: [ralphs_whole_gallon, ralphs_1pct_gallon, ralphs_skim_gallon]
       - id: same_price_other_product
         rule: >-
           Gives $4.49 for a different product. Stremicks Organic 2% Half
