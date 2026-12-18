@@ -12,7 +12,7 @@ Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wra
 uv sync                                  # install deps + dev group (mypy, pytest, ruff)
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent "cheapest eggs?" --zip 90024   # ask Claude; calls the real Kroger and Anthropic APIs
-uv run evals/run_evals.py [Q1]        # golden evals on recorded Kroger data; calls the real Anthropic API
+uv run evals/run_evals.py [Q1] [--runs N]   # golden evals on recorded Kroger data; calls the real Anthropic API N times per case
 uv run --extra ui kroger-agent-ui                 # local Streamlit UI; same real API calls per click
 uv run ruff check . && uv run ruff format .
 uv run mypy --strict src tests scripts evals
@@ -88,6 +88,8 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
   - The "lead" is the first paragraph, list item or table row that names a tracked product; its first-named product is the pick. A pick in a list item counts as no single pick.
   - Setup checks use `AgentResult.deals`: every tracked product was sent to Claude, each regex matches only its own product's description, and the expected prices match. A trap product the agent didn't send passes (its traps can't fire) if its regex matches nothing sent. A missing pick fails: the agent never showed Claude the answer. Any other setup failure means the case or fixture is wrong.
   - Only `LEAD_CHECKS` (`leads_with_one_pick`, `pick_is_lowest_per_ounce`) judge whatever the answer leads with. Every other `correct_when` check fails unless the lead is the expected pick, so a sale word about another product can't pass it.
+  - A price is the regular one when a marker sits right before its `$` ("regular $4.99", "was", "~~$4.99"), or "regular"/"before" follows it with no `$` after ("$4.99 regular"); in "$4.49 (regular $4.99)" only $4.99 is. Sale words right after a negation ("no sale") don't count.
+  - `--runs N` runs each case N times, prints each run's failed rules and, for a failed run, the answer, then each rule's pass rate. An agent error fails every rule for that run. Passing runs don't print their answer.
   - `tests/test_run_evals.py` tests the grader on made-up answers. It never runs the agent.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.

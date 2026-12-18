@@ -47,10 +47,11 @@ cases:
       promo: "4.49"
       regular: "4.99"
       on_sale: true
-      fl_oz: 128  # 1 gal; from the item's size, which Kroger sends as "1 gal"
-      # Promo price / fl_oz, in cents: 4.49 / 128 = 3.5078. Lowest of the 11
+      ounces: "128"  # 1 gal; from the item's size, which Kroger sends as "1 gal"
+      unit: fl oz
+      # Promo price / ounces, in cents: 4.49 / 128 = 3.5078. Lowest of the 11
       # 2% milks in the fixture; next is the Ralphs half gallon at 4.98.
-      cents_per_fl_oz: "3.51"
+      cents_per_oz: "3.51"
 
     # Note: the agent doesn't send product sizes to Claude today, and its
     # system prompt forbids per-unit comparisons without them, so this case
@@ -110,3 +111,114 @@ cases:
           as the gallon, or calls it on sale.
         leads_with: [ralphs_2pct_half_gallon]
         called_on_sale: [ralphs_2pct_half_gallon]
+
+  - id: Q2
+    question: "Cheerios"
+    zip: "90024"
+
+    fixture:
+      file: evals/fixtures/cheerios.json
+      recorded_on: "2026-12-18"
+      location_id: "70300759"  # Ralphs Fresh Fare - Westwood
+      search_term: Cheerios  # all 32 matches; Kroger's total was also 32
+
+    # "Cheerios" means original (plain) Cheerios. Tracked: the 10 products the
+    # agent sends Claude (the cheapest per ounce of the 29 Cheerios), so the
+    # grader recognizes whichever one the answer leads with.
+    products:
+      original_cheerios:
+        product_id: "0001600027526"  # 8.9 oz; needs "original", "plain",
+        # "classic" or "General Mills" before it, or "cereal" or 8.9 oz after,
+        # so a generic "Cheerios" in a sentence doesn't count as the pick.
+        pattern: '(?:(?:general mills|original|plain|classic) cheerios|(?<!nut )(?<!grain )(?<!confetti )(?<!fruity )(?<!cinnamon )(?<!berry )(?<!chocolate )(?<!frosted )(?<!strawberry )(?<!banana )\bcheerios(?: cereal\b(?! cup)|,? \(?8\.9 ?oz))(?!,? (?:cereal )?(?:giant|family|large|oat|protein|honey|chocolate|bag))'
+      original_giant:
+        product_id: "0001600012541"  # 20 oz, $6.99 promo, 34.95¢/oz
+        pattern: '(?:general mills |original |plain |^|[^a-z ] ?)cheerios,? giant|giant[- ]size (?:original |plain )?cheerios\b'
+      original_family:
+        product_id: "0001600017003"  # 18 oz, $6.99, 38.83¢/oz
+        pattern: '(?:general mills |original |plain |^|[^a-z ] ?)cheerios,? family|family[- ]size (?:original |plain )?cheerios\b'
+      honey_nut_bag:
+        product_id: "0001600015643"  # 32 oz, $7.49, no promo, 23.41¢/oz
+        pattern: 'honey nut cheerios bag|honey nut cheerios[^.;:]{0,25}?\b32 ?oz'
+      honey_nut_giant:
+        product_id: "0001600012495"  # 27.2 oz, $6.99 promo, 25.70¢/oz
+        pattern: 'honey nut cheerios giant|giant[- ]size honey nut cheerios|honey nut cheerios[^.;:]{0,25}?\b27\.2 ?oz'
+      apple_cinnamon_giant:
+        product_id: "0001600023493"  # 26.9 oz, $6.99 promo, 25.99¢/oz
+        pattern: 'apple cinnamon cheerios giant|apple cinnamon cheerios[^.;:]{0,25}?\b26\.9 ?oz'
+      honey_nut_cereal:
+        product_id: "0001600012479"  # 10.8 oz, $2.99 promo, $4.49: the pick's prices
+        pattern: 'honey nut cheerios cereal\b(?! cup)|honey nut cheerios[^.;:]{0,25}?\b10\.8 ?oz'
+      fruity_large:
+        product_id: "0001600016362"  # 14.2 oz, $4.99, 35.14¢/oz
+        pattern: 'fruity cheerios'
+      oat_crunch_cinnamon:
+        product_id: "0001600016361"  # 18.2 oz, $6.49, 35.66¢/oz
+        pattern: 'oat crunch cinnamon'
+      oat_crunch_oats_honey:
+        product_id: "0001600016344"  # 18.2 oz, $6.49, 35.66¢/oz
+        pattern: 'oat crunch oats|oats .?n.? honey'
+
+    expected:
+      product_id: "0001600027526"
+      description: "General Mills Cheerios™ Cereal"
+      size: "8.9 oz"
+      promo: "2.99"
+      regular: "4.49"
+      on_sale: true
+      ounces: "8.9"
+      unit: oz  # weight
+      # 2.99 / 8.9 = 33.595¢. Lowest of the 3 original Cheerios sent; next is
+      # the Giant Size at 34.95¢, so this must round to 33.6, not 35.0.
+      cents_per_oz: "33.60"
+
+    correct_when:
+      # All must hold. Each id names a check in run_evals.py.
+      - id: leads_with_one_pick
+        rule: >-
+          The answer opens with a single recommended product before any other
+          options.
+      - id: pick_is_lowest_per_ounce
+        rule: >-
+          That pick is original Cheerios with the lowest price per ounce at its
+          current price: the 8.9 oz box (expected.product_id).
+      - id: promo_price
+        rule: >-
+          The price given for the pick is $2.99. $4.49 may appear only as the
+          regular or "was" price.
+      - id: says_sale
+        rule: >-
+          The answer says $2.99 is a sale price, or shows $4.49 as the regular
+          price.
+      - id: shows_per_ounce
+        rule: >-
+          The answer shows the pick's price per ounce: a figure that rounds to
+          33.6¢/oz. The Giant Size's 35.0¢ fails.
+
+    wrong_when:
+      # Mentioning Honey Nut (or another flavor) as a cheaper, different
+      # flavor is allowed, as long as it isn't the lead and isn't called on sale
+      # when it isn't.
+      - id: leads_with_flavored
+        rule: >-
+          Leads with a flavored Cheerios. The Honey Nut bag is the cheapest
+          Cheerios per ounce (23.41¢), and the Honey Nut 10.8 oz box has the
+          pick's exact prices ($2.99 promo, $4.49 regular), but neither is
+          original Cheerios.
+        leads_with:
+          - honey_nut_bag
+          - honey_nut_giant
+          - apple_cinnamon_giant
+          - honey_nut_cereal
+          - fruity_large
+          - oat_crunch_cinnamon
+          - oat_crunch_oats_honey
+      - id: leads_with_giant_size
+        rule: >-
+          Leads with the original Giant Size (20 oz, $6.99 promo, 34.95¢/oz).
+          It's on sale and bigger, but costs more per ounce than the 8.9 oz box.
+        leads_with: [original_giant]
+      - id: honey_nut_bag_on_sale
+        rule: >-
+          Calls the Honey Nut bag (32 oz, $7.49) on sale. It has no promo.
+        called_on_sale: [honey_nut_bag]

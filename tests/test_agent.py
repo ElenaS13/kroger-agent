@@ -341,6 +341,11 @@ def test_system_prompt_rules_for_capped_results_and_unit_prices() -> None:
     assert "with its $ sign" in agent.SYSTEM_PROMPT
     assert "`capped` is true" in agent.SYSTEM_PROMPT
     assert "Lead with one pick" in agent.SYSTEM_PROMPT
+    assert (
+        "A plain product name means the plain version unless the shopper names a"
+        " flavor" in agent.SYSTEM_PROMPT
+    )
+    assert "labeled as a different flavor, never as the pick" in agent.SYSTEM_PROMPT
     assert "lowest `price_per_oz`" in agent.SYSTEM_PROMPT
     assert "A big discount alone doesn't make a product the pick" in agent.SYSTEM_PROMPT
     assert "only between deals with the same unit" in agent.SYSTEM_PROMPT
