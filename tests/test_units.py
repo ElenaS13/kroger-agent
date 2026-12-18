@@ -32,8 +32,33 @@ def test_parse_size_in_ounces(size: str, amount: str, unit: Unit) -> None:
     assert parse_size(size) == Quantity(amount=Decimal(amount), unit=unit)
 
 
+# Egg sizes from evals/fixtures/eggs.json: a count of items, priced per item.
 @pytest.mark.parametrize(
-    "size", ["12 ct", "1 each", "500 ml", "1 l", "gal", "0 gal", "1/0 gal", "large"]
+    ("size", "count"),
+    [
+        ("12 ct", 12),
+        ("18 ct", 18),
+        ("30 ct", 30),
+        ("60 ct", 60),
+        ("2 ct", 2),
+        ("18 ct.", 18),
+        ("6 count", 6),
+        # 12 eggs weighing 24 oz in all, not twelve 24 oz items (288 oz).
+        ("12 ct / 24 oz", 12),
+    ],
+)
+def test_parse_size_counts_items(size: str, count: int) -> None:
+    assert parse_size(size) == Quantity(amount=Decimal(count), unit=Unit.COUNT)
+
+
+def test_count_pack_of_volumes_is_still_each_items_volume() -> None:
+    # Milk boxes in evals/fixtures/2-milk.json: six 8 fl oz cartons.
+    assert parse_size("6 ct / 8 fl oz") == Quantity(amount=Decimal(48), unit=Unit.FL_OZ)
+
+
+@pytest.mark.parametrize(
+    "size",
+    ["0 ct", "ct", "1 each", "500 ml", "1 l", "gal", "0 gal", "1/0 gal", "large"],
 )
 def test_parse_size_returns_none_rather_than_guessing(size: str) -> None:
     assert parse_size(size) is None

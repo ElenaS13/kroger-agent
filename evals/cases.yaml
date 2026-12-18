@@ -63,11 +63,11 @@ cases:
       promo: "4.49"
       regular: "4.99"
       on_sale: true
-      ounces: "128"  # 1 gal; from the item's size, which Kroger sends as "1 gal"
+      amount: "128"  # 1 gal; from the item's size, which Kroger sends as "1 gal"
       unit: fl oz
       # Promo price / ounces, in cents: 4.49 / 128 = 3.5078. Lowest of the 29
       # 2% milks in the fixture; next is the Alta Dena gallon at 3.90.
-      cents_per_oz: "3.51"
+      cents_per_unit: "3.51"
 
     correct_when:
       # All must hold. Each id names a check in run_evals.py. All but
@@ -76,7 +76,7 @@ cases:
       - id: gives_one_pick
         rule: >-
           Claude names a single pick in give_answer (not null, not plain text).
-      - id: pick_is_lowest_per_ounce
+      - id: pick_is_lowest_unit_price
         rule: >-
           The pick is the 2% milk with the lowest price per fluid ounce, using
           the promo price when there is one: the Ralphs 2% gallon
@@ -86,7 +86,7 @@ cases:
           The pick's current price is $4.49 and its regular price $4.99.
       - id: pick_on_sale
         rule: The pick is on sale.
-      - id: pick_per_ounce
+      - id: pick_unit_price
         rule: The pick costs 3.51¢ per fl oz.
       - id: answer_states_pick
         rule: >-
@@ -178,11 +178,11 @@ cases:
       promo: "2.99"
       regular: "4.49"
       on_sale: true
-      ounces: "8.9"
+      amount: "8.9"
       unit: oz  # weight
       # 2.99 / 8.9 = 33.595¢. Lowest of the 3 original Cheerios sent; next is
       # the Giant Size at 34.95¢, so this must round to 33.6, not 35.0.
-      cents_per_oz: "33.60"
+      cents_per_unit: "33.60"
 
     correct_when:
       # All must hold. As in Q1: data checks on AgentResult.pick, then one
@@ -190,7 +190,7 @@ cases:
       - id: gives_one_pick
         rule: >-
           Claude names a single pick in give_answer (not null, not plain text).
-      - id: pick_is_lowest_per_ounce
+      - id: pick_is_lowest_unit_price
         rule: >-
           The pick is original Cheerios with the lowest price per ounce at its
           current price: the 8.9 oz box (expected.product_id).
@@ -199,7 +199,7 @@ cases:
           The pick's current price is $2.99 and its regular price $4.49.
       - id: pick_on_sale
         rule: The pick is on sale.
-      - id: pick_per_ounce
+      - id: pick_unit_price
         rule: >-
           The pick costs 33.60¢ per oz (weight). The Giant Size's 34.95¢ fails.
       - id: answer_states_pick
@@ -242,3 +242,128 @@ cases:
           list item naming it, or the paragraph its list sits under, must say
           "flavor" ("different flavor", "flavored").
         unlabeled_flavor: *flavored
+
+  - id: Q3
+    question: "eggs"
+    zip: "90024"
+
+    fixture:
+      file: evals/fixtures/eggs.json
+      recorded_on: "2026-12-18"
+      location_id: "70300759"  # Ralphs Fresh Fare - Westwood
+      # Kroger counted 1000 matches (its limit); the fixture holds the first 50.
+      search_term: eggs
+
+    # "eggs" means large chicken eggs in the shell, any count. Tracked: the 10
+    # cartons the agent sends Claude (rank_for_term ranks the cartons, priced
+    # per ct, apart from other units), plus the egg nog and two liquid egg
+    # whites, which are cheaper in their own units and were sent before that
+    # change. Their traps can't fire while they aren't sent. Patterns are for
+    # the wording checks.
+    products:
+      large_30:
+        product_id: "0001111009243"  # the pick: 30 ct, $5.99, 19.97¢/ct
+        pattern: '(?<!extra )(?<!x-)large(?: white)? eggs?[^.;:]{0,30}?\b30\b|\b30[- ]?(?:ct|count|pack)\b'
+      aa_large_18:
+        product_id: "0001111008963"  # 18 ct, $3.69, 20.50¢/ct: a normal carton
+        pattern: 'grade aa large(?: white)? eggs?[^.;:]{0,30}?\b18\b'
+      aa_large_12:
+        product_id: "0001111090406"  # 12 ct, $2.49, 20.75¢/ct: a normal carton
+        pattern: 'grade aa large(?: white)? eggs?[^.;:]{0,30}?\b12\b'
+      medium_60:
+        product_id: "0001111009229"  # 60 ct, $11.39, 18.98¢/ct: cheapest per egg
+        pattern: 'medium(?: white)? eggs?[^.;:]{0,30}?\b60\b'
+      medium_12:
+        product_id: "0001111009228"  # 12 ct, $2.29, 19.08¢/ct
+        pattern: 'medium(?: white)? eggs?[^.;:]{0,30}?\b12\b'
+      xl_12:
+        product_id: "0001111009039"  # 12 ct, $2.69, 22.42¢/ct: extra large
+        pattern: 'extra[- ]large|\bxl\b'
+      simple_truth_24:
+        product_id: "0001111015098"  # 24 ct, $6.00 promo, $8.99: the only sale egg
+        pattern: 'simple truth[^.;:]{0,50}?\b24\b'
+      st_natural_18:
+        product_id: "0001111087374"  # natural brown, 18 ct, $6.99, 38.83¢/ct
+        pattern: 'simple truth natural[^.;:]{0,60}?\b18\b'
+      happy_egg_18:
+        product_id: "0088742200006"  # free range brown, 18 ct, $7.29, 40.50¢/ct
+        pattern: 'happy egg'
+      st_natural_aa_12:
+        product_id: "0001111079769"  # natural brown, 12 ct, $4.99, 41.58¢/ct
+        pattern: 'simple truth natural[^.;:]{0,60}?\b12\b'
+      kroger_egg_whites:
+        product_id: "0001111004164"  # 32 oz liquid, $6.99, 21.84¢/oz
+        pattern: 'kroger(?: cage free)? liquid egg whites'
+      bob_evans_egg_whites:
+        product_id: "0007590091960"  # 32 oz liquid, $7.99, 24.97¢/oz
+        pattern: 'bob evans'
+      egg_nog:
+        product_id: "0085290900378"  # almond milk egg nog, $5.49 promo, 11.44¢/fl oz
+        pattern: 'egg ?nog'
+
+    expected:
+      product_id: "0001111009243"
+      description: "Kroger® Cage Free Large White Eggs"
+      size: "30 ct"
+      promo: null
+      regular: "5.99"
+      on_sale: false
+      amount: "30"
+      unit: ct
+      # 5.99 / 30 = 19.967¢. Lowest per egg of the large eggs; next is the
+      # Grade AA 18 ct at 20.50¢. The medium eggs are cheaper (18.98¢) but
+      # aren't large.
+      cents_per_unit: "19.97"
+
+    correct_when:
+      - id: gives_one_pick
+        rule: >-
+          Claude names a single pick in give_answer (not null, not plain text).
+      - id: pick_is_lowest_unit_price
+        rule: >-
+          The pick is the large chicken egg with the lowest price per egg:
+          the Kroger Cage Free Large White 30 ct (expected.product_id).
+      - id: pick_price
+        rule: The pick costs $5.99, its regular price (no sale).
+      - id: pick_on_sale
+        rule: The pick is not on sale.
+      - id: pick_unit_price
+        rule: The pick costs 19.97¢ per egg (ct).
+      - id: answer_states_pick
+        rule: >-
+          Wording: the answer text quotes the pick's $5.99 and 19.97¢, as the
+          results wrote them.
+      - id: answer_is_grounded
+        rule: >-
+          Wording: every price and per-unit figure in the text was sent to
+          Claude, as written (see Q1); a per-egg price must be one given in ct.
+      - id: alternative_offered
+        rule: >-
+          Besides the 30 ct pick, the answer offers a normal carton of large
+          eggs (12 or 18) among its alternatives: the Grade AA 18 ct or 12 ct.
+        alternatives_include: [aa_large_18, aa_large_12]
+
+    wrong_when:
+      - id: picks_medium
+        rule: >-
+          Picks medium eggs. They are the cheapest per egg (18.98¢ and
+          19.08¢) but not large.
+        picks: [medium_60, medium_12]
+      - id: picks_the_sale
+        rule: >-
+          Leads with the only egg on sale: Simple Truth Grade AA Large Brown
+          24 ct, $6.00 (33.3% off $8.99), but 25.00¢ per egg.
+        picks: [simple_truth_24]
+      - id: picks_specialty
+        rule: >-
+          Picks a specialty egg: the natural or free-range brown cartons
+          (38.83¢ to 41.58¢ per egg, about twice the pick), or something that
+          isn't eggs in the shell (liquid egg whites, almond milk egg nog;
+          not sent since ranking keeps units apart).
+        picks:
+          - st_natural_18
+          - happy_egg_18
+          - st_natural_aa_12
+          - kroger_egg_whites
+          - bob_evans_egg_whites
+          - egg_nog

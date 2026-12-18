@@ -277,7 +277,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "promo": "$2.50",
             "pct_off": "35.9",
             "size": None,
-            "price_per_oz": None,
+            "unit_price": None,
         },
         {
             "ref": "p2",
@@ -286,7 +286,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "promo": None,
             "pct_off": None,
             "size": None,
-            "price_per_oz": None,
+            "unit_price": None,
         },
         {
             "ref": "p3",
@@ -295,7 +295,7 @@ def test_tool_result_is_trimmed_and_money_is_two_decimal_strings() -> None:
             "promo": None,
             "pct_off": None,
             "size": None,
-            "price_per_oz": None,
+            "unit_price": None,
         },
     ]
     assert "product_id" not in payload["deals"][0]
@@ -309,7 +309,7 @@ def test_deal_summary_never_holds_floats() -> None:
         "promo": "$3.49",
         "pct_off": "16.7",
         "size": "1/2 gal",
-        "price_per_oz": "5.45¢/fl oz",  # sale price: 3.49 / 64 fl oz
+        "unit_price": "5.45¢/fl oz",  # sale price: 3.49 / 64 fl oz
     }
 
 
@@ -337,23 +337,24 @@ def test_tool_result_passes_krogers_total_and_capped(
 
 def test_system_prompt_rules_for_capped_results_and_unit_prices() -> None:
     assert "showing top results" in agent.SYSTEM_PROMPT
-    assert "lowest price per ounce among the" in agent.SYSTEM_PROMPT
+    assert "lowest unit price among the" in agent.SYSTEM_PROMPT
     assert "first 250 matches searched" in agent.SYSTEM_PROMPT
     assert "Don't call them the first results" in agent.SYSTEM_PROMPT
     assert '"at least <total>"' in agent.SYSTEM_PROMPT
     assert "with its $ sign" in agent.SYSTEM_PROMPT
     assert "never convert it to dollars, never put a $" in agent.SYSTEM_PROMPT
-    assert "never add a per-ounce figure of your own" in agent.SYSTEM_PROMPT
+    assert "never add a unit price of your own" in agent.SYSTEM_PROMPT
     assert "`capped` is true" in agent.SYSTEM_PROMPT
     assert "Lead with one pick" in agent.SYSTEM_PROMPT
-    assert (
-        "A plain product name means the plain version unless the shopper names a"
-        " flavor" in agent.SYSTEM_PROMPT
-    )
-    assert "labeled as a different flavor, never as the pick" in agent.SYSTEM_PROMPT
-    assert "lowest `price_per_oz`" in agent.SYSTEM_PROMPT
+    assert "means the standard version most shoppers mean" in agent.SYSTEM_PROMPT
+    assert '"eggs" means large chicken eggs in the shell' in agent.SYSTEM_PROMPT
+    assert "labeled as a different flavor" in agent.SYSTEM_PROMPT
+    assert "never as the pick" in agent.SYSTEM_PROMPT
+    assert "lowest `unit_price`" in agent.SYSTEM_PROMPT
     assert "A big discount alone doesn't make a product the pick" in agent.SYSTEM_PROMPT
     assert "only between deals with the same unit" in agent.SYSTEM_PROMPT
+    assert "oz with oz, ct with ct" in agent.SYSTEM_PROMPT
+    assert "per item for counts" in agent.SYSTEM_PROMPT
     assert "never work out a per-unit price yourself" in agent.SYSTEM_PROMPT
 
 
@@ -403,7 +404,7 @@ def test_tool_result_sends_lowest_per_ounce_not_biggest_discount() -> None:
     assert len(sent) == agent.MAX_DEALS
     assert sent[0]["description"] == "Store 2% Milk Gallon"
     assert sent[0]["size"] == "1 gal"
-    assert sent[0]["price_per_oz"] == "3.51¢/fl oz"
+    assert sent[0]["unit_price"] == "3.51¢/fl oz"
 
 
 def _kroger_validation_error() -> ValidationError:
@@ -563,15 +564,15 @@ def test_give_answer_returns_the_pick_as_data_from_the_deals_sent() -> None:
         price=Decimal("4.49"),
         regular_price=Decimal("4.99"),
         on_sale=True,
-        cents_per_oz=Decimal("3.51"),
+        cents_per_unit=Decimal("3.51"),
         unit=Unit.FL_OZ,
     )
     assert [a.product_id for a in result.alternatives] == [
         "Milk 12ct",
         "Milk Half Gallon",
     ]
-    unpriced_per_oz = result.alternatives[0]
-    assert (unpriced_per_oz.cents_per_oz, unpriced_per_oz.unit) == (None, None)
+    unpriced_per_unit = result.alternatives[0]
+    assert (unpriced_per_unit.cents_per_unit, unpriced_per_unit.unit) == (None, None)
     half = result.alternatives[1]
     assert (half.price, half.regular_price, half.on_sale) == (
         Decimal("3.19"),
@@ -684,3 +685,49 @@ def test_give_answer_tool_is_strict_and_the_prompt_asks_for_it() -> None:
     assert schema["additionalProperties"] is False
     assert "call give_answer once, on its own" in agent.SYSTEM_PROMPT
     assert "Refs are only for give_answer: never write them" in agent.SYSTEM_PROMPT
+
+
+def test_count_sizes_send_a_price_per_item() -> None:
+    eggs = _deal("Large Eggs", "2.49", None, "12 ct")
+    carton = _deal("Organic Eggs", "5.99", None, "12 ct / 24 oz")  # 24 oz total
+
+    assert DealSummary.from_deal(eggs).unit_price == "20.75¢/ct"
+    assert DealSummary.from_deal(carton).unit_price == "49.92¢/ct"
+
+
+def test_rank_for_term_compares_unit_prices_only_within_one_unit() -> None:
+    # From eggs.json: the egg nog is cheaper per fl oz than any carton is per
+    # egg, and the egg whites per oz than most cartons. Cartons are the main
+    # kind (most deals), so they rank first, each kind cheapest first.
+    deals = (
+        _deal("Almond Milk Egg Nog", "7.49", "5.49", "48 fl oz"),  # 11.44¢/fl oz
+        _deal("Liquid Egg Whites", "6.99", None, "32 oz"),  # 21.84¢/oz
+        _deal("Large White Eggs 18", "3.69", None, "18 ct"),  # 20.50¢/ct
+        _deal("Large White Eggs 30", "5.99", None, "30 ct"),  # 19.97¢/ct
+        _deal("Brown Eggs", "6.99", None, "18 ct"),  # 38.83¢/ct
+        _deal("Egg Substitute", "8.49", None, "32 oz"),  # 26.53¢/oz
+        _deal("Pickled Eggs", None, None, "18 oz"),  # unpriced: last
+    )
+
+    ranked = [d.description for d in agent.rank_for_term(deals, "eggs")]
+
+    assert ranked == [
+        "Large White Eggs 30",
+        "Large White Eggs 18",
+        "Brown Eggs",
+        "Liquid Egg Whites",
+        "Egg Substitute",
+        "Almond Milk Egg Nog",
+        "Pickled Eggs",
+    ]
+
+
+def test_rank_for_term_breaks_equal_kind_counts_by_unit_order() -> None:
+    deals = (
+        _deal("Eggs 12", "2.49", None, "12 ct"),
+        _deal("Egg Whites", "1.00", None, "32 oz"),
+    )
+
+    ranked = [d.description for d in agent.rank_for_term(deals, "egg")]
+
+    assert ranked == ["Egg Whites", "Eggs 12"]  # one each: oz comes before ct

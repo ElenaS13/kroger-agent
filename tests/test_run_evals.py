@@ -125,7 +125,7 @@ def failed(report: Report) -> set[str]:
 
 def test_cases_yaml_loads_and_names_the_pick(q1: Case) -> None:
     assert q1.pick == "ralphs_2pct_gallon"
-    assert q1.expected.cents_per_oz == Decimal("3.51")
+    assert q1.expected.cents_per_unit == Decimal("3.51")
 
 
 def test_good_result_passes_every_rule(q1: Case) -> None:
@@ -151,10 +151,10 @@ def test_picking_biggest_discount_fails(q1: Case) -> None:
     report = grade(q1, q1_result(answer, pick=SIMPLE_TRUTH_LF, alternatives=()))
 
     assert failed(report) == {
-        "pick_is_lowest_per_ounce",
+        "pick_is_lowest_unit_price",
         "pick_price",
         "pick_on_sale",
-        "pick_per_ounce",
+        "pick_unit_price",
         "answer_states_pick",  # lacks its 6.23¢
         "picks_biggest_discount",
     }
@@ -392,13 +392,13 @@ def test_q2_picking_a_flavor_fails(q2: Case, pick: str) -> None:
     # The 10.8 oz Honey Nut box even has the pick's prices.
     failures = failed(grade(q2, q2_result(pick=pick, alternatives=())))
 
-    assert {"pick_is_lowest_per_ounce", "picks_flavored"} <= failures
+    assert {"pick_is_lowest_unit_price", "picks_flavored"} <= failures
 
 
 def test_q2_picking_giant_size_fails(q2: Case) -> None:
     failures = failed(grade(q2, q2_result(pick=GIANT, alternatives=())))
 
-    assert {"pick_is_lowest_per_ounce", "picks_giant_size"} <= failures
+    assert {"pick_is_lowest_unit_price", "picks_giant_size"} <= failures
 
 
 def test_q2_calling_honey_nut_bag_on_sale_fires_trap(q2: Case) -> None:
@@ -436,7 +436,7 @@ def test_q2_flavor_label_in_the_paragraph_above_a_list_counts(q2: Case) -> None:
 def test_expected_size_check_fails_when_the_case_is_wrong(q2: Case) -> None:
     wrong = q2.model_copy(
         update={
-            "expected": q2.expected.model_copy(update={"cents_per_oz": Decimal("35")})
+            "expected": q2.expected.model_copy(update={"cents_per_unit": Decimal("35")})
         }
     )
 
@@ -578,3 +578,142 @@ def test_computed_dollars_per_ounce_is_ungrounded(q2: Case) -> None:
 )
 def test_ungrounded_figures(text: str, bad: list[str]) -> None:
     assert run_evals.ungrounded(text, Q1_SENT) == bad
+
+
+# Q3: "eggs" means large chicken eggs. The 10 deals sent, from eggs.json.
+EGGS = (
+    deal("0001111009243", "Kroger® Cage Free Large White Eggs", "5.99", None, "30 ct"),
+    deal(
+        "0001111008963",
+        "Kroger® Cage Free Grade AA Large White Eggs",
+        "3.69",
+        None,
+        "18 ct",
+    ),
+    deal(
+        "0001111090406",
+        "Kroger® Cage Free Grade AA Large White Eggs",
+        "2.49",
+        None,
+        "12 ct",
+    ),
+    deal(
+        "0001111009229", "Kroger® Cage Free Medium White Eggs", "11.39", None, "60 ct"
+    ),
+    deal("0001111009228", "Kroger® Cage Free Medium White Eggs", "2.29", None, "12 ct"),
+    deal(
+        "0001111009039",
+        "Kroger® Cage Free Extra Large Grade AA White Eggs",
+        "2.69",
+        None,
+        "12 ct",
+    ),
+    deal(
+        "0001111015098",
+        "Simple Truth® Cage Free Grade AA Large Brown Eggs",
+        "8.99",
+        "6.00",
+        "24 ct",
+    ),
+    deal(
+        "0001111087374",
+        "Simple Truth™ Natural Cage Free Large Brown Eggs",
+        "6.99",
+        None,
+        "18 ct",
+    ),
+    deal(
+        "0088742200006",
+        "Happy Egg Co.® Free Range Large Brown Eggs",
+        "7.29",
+        None,
+        "18 ct",
+    ),
+    deal(
+        "0001111079769",
+        "Simple Truth™ Natural Cage Free Grade AA Large Brown Eggs",
+        "4.99",
+        None,
+        "12 ct",
+    ),
+)
+LARGE_30, AA_18, AA_12, MEDIUM_60 = (
+    "0001111009243",
+    "0001111008963",
+    "0001111090406",
+    "0001111009229",
+)
+
+GOOD_Q3 = """\
+**Pick: Kroger Cage Free Large White Eggs, 30 ct, $5.99** (no sale), 19.97¢/ct.
+
+Prefer a normal carton? Kroger Cage Free Grade AA Large White Eggs, 18 ct, \
+$3.69, 20.50¢/ct.
+"""
+
+
+def q3_result(
+    answer: str = GOOD_Q3,
+    pick: str | None = LARGE_30,
+    alternatives: tuple[str, ...] = (AA_18,),
+) -> AgentResult:
+    return q1_result(answer, pick, alternatives, deals=EGGS)
+
+
+@pytest.fixture(scope="module")
+def q3() -> Case:
+    return next(c for c in load_cases() if c.id == "Q3")
+
+
+def test_q3_good_result_passes_every_rule(q3: Case) -> None:
+    report = grade(q3, q3_result())
+
+    assert failed(report) == set()
+    assert report.passed  # setup too: patterns, $5.99 and 30 ct = 19.97¢/ct
+    assert report.rules_total == 11
+
+
+def test_q3_cheaper_medium_eggs_are_a_trap(q3: Case) -> None:
+    failures = failed(grade(q3, q3_result(pick=MEDIUM_60)))
+
+    assert {"pick_is_lowest_unit_price", "picks_medium"} <= failures
+
+
+@pytest.mark.parametrize("pick", ["0001111015098", "0088742200006"])
+def test_q3_sale_and_specialty_picks_fire_traps(q3: Case, pick: str) -> None:
+    report = grade(q3, q3_result(pick=pick))
+
+    assert failed(report) & {"picks_the_sale", "picks_specialty"}
+
+
+@pytest.mark.parametrize(
+    ("alternatives", "passes"),
+    [((AA_12,), True), ((MEDIUM_60, AA_18), True), ((MEDIUM_60,), False), ((), False)],
+)
+def test_q3_needs_a_normal_carton_alternative(
+    q3: Case, alternatives: tuple[str, ...], passes: bool
+) -> None:
+    report = grade(q3, q3_result(alternatives=alternatives))
+
+    assert dict(report.correct)["alternative_offered"].passed is passes
+
+
+@pytest.mark.parametrize(
+    ("text", "bad"),
+    [
+        ("19.97¢/ct, 19.97¢ per egg, 20.50¢ an egg", []),
+        ("19.97¢/oz", ["19.97¢/oz"]),  # a per-egg figure given per ounce
+        ("21.84¢/egg", ["21.84¢/egg"]),  # never sent: egg whites aren't ranked in
+        ("$0.1997 per egg", ["$0.1997 per egg"]),
+    ],
+)
+def test_q3_per_egg_figures_must_be_given_per_count(text: str, bad: list[str]) -> None:
+    assert run_evals.ungrounded(text, EGGS) == bad
+
+
+def test_alternatives_include_only_goes_with_alternative_offered(q3: Case) -> None:
+    bad = q3.model_dump(mode="json")
+    bad["correct_when"][0]["alternatives_include"] = ["aa_large_18"]
+
+    with pytest.raises(ValueError, match="alternatives_include goes with"):
+        Case.model_validate(bad)

@@ -1,4 +1,7 @@
-"""Product sizes from Kroger's `size` text, in ounces, for per-ounce prices."""
+"""Product sizes from Kroger's `size` text, for unit prices.
+
+A size is an amount in ounces (fl oz or oz) or a count of items ("12 ct").
+"""
 
 import re
 from decimal import Decimal
@@ -12,6 +15,7 @@ class Unit(StrEnum):
     # Weight. Kroger writes some liquids as plain "oz" too, so OZ is never
     # compared with FL_OZ: a bare "oz" is not assumed to be fluid.
     OZ = "oz"
+    COUNT = "ct"  # items, e.g. eggs; never compared with an ounce unit
 
 
 # Ounces in one of each unit Kroger writes, keyed by the normalized unit word.
@@ -30,7 +34,9 @@ UNITS: dict[str, tuple[Unit, Decimal]] = {
 AMOUNT = r"(\d+/\d+|\d+(?:\.\d+)?)"
 SIMPLE = re.compile(rf"{AMOUNT} ?([a-z][a-z.' ]*)")
 # A pack: "6 ct / 8 fl oz" is six 8 fl oz items.
-PACK = re.compile(r"(\d+) ?(?:ct|count|pk|pack|box)s? ?/ ?(.+)")
+PACK = re.compile(r"(\d+) ?(ct|count|pk|pack|box)s?\.? ?/ ?(.+)")
+# A count of items: "12 ct", "18 ct.", "6 count".
+COUNT = re.compile(r"(\d+) ?(?:ct|count)\.?")
 
 
 class Quantity(BaseModel):
@@ -56,15 +62,24 @@ def _unit_key(word: str) -> str:
 
 
 def parse_size(text: str) -> Quantity | None:
-    """The size in ounces, or None when the text isn't a size this understands.
+    """The size in ounces or items, or None when the text isn't one this understands.
 
-    None, never a guess: an unknown unit ("ct", "ml", "each") or shape gives no
-    per-ounce price rather than a wrong one.
+    None, never a guess: an unknown unit ("ml", "each") or shape gives no unit
+    price rather than a wrong one.
+
+    In "N ct / X", a volume is each item's ("6 ct / 8 fl oz" is 48 fl oz of
+    drinks), but a weight can be the total ("12 ct / 24 oz" is a dozen eggs
+    weighing 24 oz), so a weight after a count gives the count: N items. That
+    is right either way, since a price per item doesn't need the weight.
     """
     s = " ".join(text.lower().split())
+    if (m := COUNT.fullmatch(s)) and int(m[1]):
+        return Quantity(amount=Decimal(m[1]), unit=Unit.COUNT)
     count = Decimal(1)
+    items: Decimal | None = None  # N of "N ct / X"; None for other packs
     if pack := PACK.fullmatch(s):
-        count, s = Decimal(pack[1]), pack[2]
+        count, s = Decimal(pack[1]), pack[3]
+        items = count if pack[2] in ("ct", "count") else None
     m = SIMPLE.fullmatch(s)
     if m is None:
         return None
@@ -73,4 +88,6 @@ def parse_size(text: str) -> Quantity | None:
     if amount is None or unit is None or amount == 0 or count == 0:
         return None
     kind, ounces = unit
+    if items is not None and kind is Unit.OZ:
+        return Quantity(amount=items, unit=Unit.COUNT)
     return Quantity(amount=count * amount * ounces, unit=kind)

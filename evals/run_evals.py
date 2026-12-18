@@ -62,9 +62,9 @@ class Expected(Frozen):
     promo: Decimal | None  # None when the pick isn't on sale
     regular: Decimal
     on_sale: bool
-    ounces: Decimal = Field(gt=0)  # the pick's size in `unit`
-    unit: Unit  # "fl oz" (volume) or "oz" (weight)
-    cents_per_oz: Decimal  # price_now / ounces, in cents, to 0.01
+    amount: Decimal = Field(gt=0)  # the pick's size in `unit`
+    unit: Unit  # "fl oz" (volume), "oz" (weight) or "ct" (items)
+    cents_per_unit: Decimal  # price_now / amount, in cents, to 0.01
 
     @property
     def price_now(self) -> Decimal:
@@ -80,6 +80,9 @@ class Rule(Frozen):
     called_on_sale: tuple[str, ...] = ()  # fires when the text calls one on sale
     # Fires when the text names one with no "flavor" label near it.
     unlabeled_flavor: tuple[str, ...] = ()
+    # correct_when only, for alternative_offered: passes when one of these is
+    # among AgentResult.alternatives. Empty for every other rule.
+    alternatives_include: tuple[str, ...] = ()
 
     @property
     def products(self) -> tuple[str, ...]:
@@ -105,7 +108,16 @@ class Case(Frozen):
                 raise ValueError(f"run_evals.py has no check for correct_when {r.id!r}")
             if r.products:
                 raise ValueError(f"correct_when {r.id!r} can't name trap products")
+            if bool(r.alternatives_include) != (r.id == "alternative_offered"):
+                raise ValueError(
+                    f"correct_when {r.id!r}: alternatives_include goes with,"
+                    " and only with, alternative_offered"
+                )
+            if unknown := sorted(set(r.alternatives_include) - self.products.keys()):
+                raise ValueError(f"correct_when {r.id!r} names unknown {unknown}")
         for r in self.wrong_when:
+            if r.alternatives_include:
+                raise ValueError(f"wrong_when {r.id!r} can't use alternatives_include")
             names = r.products
             if not names:
                 raise ValueError(f"wrong_when {r.id!r} names no products to check")
@@ -146,13 +158,14 @@ SALE_WORDS = re.compile(
 # "not on sale", "isn't discounted".
 NEGATED = re.compile(r"\b(?:no|not|isn'?t|aren'?t|without|never) (?:on |an? |any )?$")
 FLAVOR_LABEL = re.compile(r"\bflavou?r")  # "flavor", "flavored", "flavours"
-# A money figure: "$4.49", "3.51¢/fl oz", "$0.3360/oz", "3.5 cents per ounce".
+# A money figure: "$4.49", "3.51¢/fl oz", "19.97¢/ct", "$0.3360/oz".
 # A bare number ("8.9 oz", "1/2 gal") has no $ or ¢ and isn't one; "33.4% off"
 # isn't matched either, since a percentage is neither a price nor per ounce.
 FIGURE = re.compile(
     r"(?<![\d.])(?P<dollar>\$ ?)?(?P<num>\d+(?:\.\d+)?)"
     r"(?: ?(?P<cents>¢|cents?\b))?"
-    r"(?: ?(?:/|per|an?|each) ?(?P<unit>fl\.? ?oz\b|fluid ounces?\b|oz\b|ounces?\b))?"
+    r"(?: ?(?:/|per|an?|each) ?(?P<unit>fl\.? ?oz\b|fluid ounces?\b|oz\b|ounces?\b"
+    r"|ct\b|count\b|items?\b|eggs?\b))?"
 )
 
 
@@ -235,7 +248,7 @@ def gives_one_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     return Outcome(True, f"picks {case.name_of(pick.product_id)}")
 
 
-def pick_is_lowest_per_ounce(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+def pick_is_lowest_unit_price(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     want = case.expected.product_id
     return Outcome(
         pick.product_id == want,
@@ -253,10 +266,10 @@ def pick_on_sale(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     return Outcome(pick.on_sale == case.expected.on_sale, f"on_sale={pick.on_sale}")
 
 
-def pick_per_ounce(case: Case, pick: PickedDeal, answer: str) -> Outcome:
+def pick_unit_price(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     exp = case.expected
-    ok = (pick.cents_per_oz, pick.unit) == (exp.cents_per_oz, exp.unit)
-    return Outcome(ok, f"{pick.cents_per_oz}¢/{pick.unit}")
+    ok = (pick.cents_per_unit, pick.unit) == (exp.cents_per_unit, exp.unit)
+    return Outcome(ok, f"{pick.cents_per_unit}¢/{pick.unit}")
 
 
 def answer_states_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
@@ -269,8 +282,8 @@ def answer_states_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
     wanted = [f"${pick.price:.2f}"] if pick.price is not None else []
     if pick.on_sale and pick.regular_price is not None:
         wanted.append(f"${pick.regular_price:.2f}")
-    if pick.cents_per_oz is not None:
-        wanted.append(f"{pick.cents_per_oz:.2f}¢")
+    if pick.cents_per_unit is not None:
+        wanted.append(f"{pick.cents_per_unit:.2f}¢")
     text = normalize(answer)
     if missing := [w for w in wanted if w not in text]:
         return Outcome(False, f"answer lacks {', '.join(missing)}")
@@ -282,32 +295,36 @@ class Grounding:
     """The figures the agent sent Claude, as the results wrote them."""
 
     prices: frozenset[str]  # "4.49": every regular and promo price
-    per_oz: frozenset[tuple[str, Unit]]  # ("3.51", Unit.FL_OZ)
+    per_unit: frozenset[tuple[str, Unit]]  # ("3.51", Unit.FL_OZ)
 
     @classmethod
     def of(cls, deals: Sequence[Deal]) -> "Grounding":
         prices = {f"{p:.2f}" for d in deals for p in (d.regular, d.promo) if p}
-        per_oz = {
-            (f"{d.cents_per_oz:.2f}", d.quantity.unit)
+        per_unit = {
+            (f"{d.cents_per_unit:.2f}", d.quantity.unit)
             for d in deals
-            if d.cents_per_oz is not None and d.quantity is not None
+            if d.cents_per_unit is not None and d.quantity is not None
         }
-        return cls(frozenset(prices), frozenset(per_oz))
+        return cls(frozenset(prices), frozenset(per_unit))
 
 
 def _units(text: str) -> frozenset[Unit]:
     """Units a written unit can mean: "fl oz" is volume; a plain "oz" either."""
     if text.startswith(("fl", "fluid")):
         return frozenset({Unit.FL_OZ})
-    return frozenset(Unit)  # Kroger itself writes some liquids in plain oz
+    if text.startswith(("ct", "count", "item", "egg")):
+        return frozenset({Unit.COUNT})
+    # Kroger itself writes some liquids in plain oz.
+    return frozenset({Unit.FL_OZ, Unit.OZ})
 
 
 def ungrounded(answer: str, deals: Sequence[Deal]) -> list[str]:
     """Money figures in `answer` that aren't a figure sent to Claude, as written.
 
-    A price must be "$x.xx" and a sent regular or promo price. A per-ounce
-    price must be "x.xx¢" and a sent deal's figure; "fl oz" after it must be
-    that deal's unit, while a plain "oz" or "ounce" matches either unit.
+    A price must be "$x.xx" and a sent regular or promo price. A unit price
+    must be "x.xx¢" and a sent deal's figure; "fl oz" or "ct"/"egg" after it
+    must be that deal's unit, while a plain "oz" or "ounce" matches either
+    ounce.
     "$3.51¢" and dollars per ounce ("$0.3360/oz") never match: the results
     give cents, so either means Claude rewrote or computed a figure.
     """
@@ -322,7 +339,7 @@ def ungrounded(answer: str, deals: Sequence[Deal]) -> list[str]:
             ok = two_places and num in sent.prices
         elif cents and not dollar:
             allowed = _units(unit) if unit else frozenset(Unit)
-            ok = two_places and any(c == num and u in allowed for c, u in sent.per_oz)
+            ok = two_places and any(c == num and u in allowed for c, u in sent.per_unit)
         else:  # "$3.51¢" or a dollars-per-ounce figure
             ok = False
         if not ok:
@@ -330,7 +347,7 @@ def ungrounded(answer: str, deals: Sequence[Deal]) -> list[str]:
     return bad
 
 
-def answer_is_grounded(case: Case, result: AgentResult) -> Outcome:
+def answer_is_grounded(case: Case, rule: Rule, result: AgentResult) -> Outcome:
     """Wording: every money figure in the text was sent to Claude, unchanged."""
     if bad := ungrounded(result.answer, result.deals):
         return Outcome(False, f"not from the results: {', '.join(bad[:5])}")
@@ -340,26 +357,39 @@ def answer_is_grounded(case: Case, result: AgentResult) -> Outcome:
 Check = Callable[[Case, PickedDeal, str], Outcome]
 CORRECT_CHECKS: dict[str, Check] = {
     "gives_one_pick": gives_one_pick,
-    "pick_is_lowest_per_ounce": pick_is_lowest_per_ounce,
+    "pick_is_lowest_unit_price": pick_is_lowest_unit_price,
     "pick_price": pick_price,
     "pick_on_sale": pick_on_sale,
-    "pick_per_ounce": pick_per_ounce,
+    "pick_unit_price": pick_unit_price,
     "answer_states_pick": answer_states_pick,
 }
+
+
+def alternative_offered(case: Case, rule: Rule, result: AgentResult) -> Outcome:
+    """One of rule.alternatives_include is among the alternatives Claude gave."""
+    wanted = {case.products[n].product_id for n in rule.alternatives_include}
+    if hit := next((a for a in result.alternatives if a.product_id in wanted), None):
+        return Outcome(True, f"offers {case.name_of(hit.product_id)}")
+    given = [case.name_of(a.product_id) for a in result.alternatives]
+    return Outcome(False, f"alternatives are {given or 'none'}")
+
+
 # Checks of the whole answer, whatever was picked (or not).
-RESULT_CHECKS: dict[str, Callable[[Case, AgentResult], Outcome]] = {
+RESULT_CHECKS: dict[str, Callable[[Case, Rule, AgentResult], Outcome]] = {
     "answer_is_grounded": answer_is_grounded,
+    "alternative_offered": alternative_offered,
 }
 # Checks that judge whatever was picked. The pick's facts are checked only when
 # it is the expected product: Stremicks has the Q1 pick's exact prices.
 ANY_PICK_CHECKS = frozenset(
-    {"gives_one_pick", "pick_is_lowest_per_ounce", "answer_states_pick"}
+    {"gives_one_pick", "pick_is_lowest_unit_price", "answer_states_pick"}
 )
 
 
-def check_correct(case: Case, rule_id: str, result: AgentResult) -> Outcome:
+def check_correct(case: Case, rule: Rule, result: AgentResult) -> Outcome:
+    rule_id = rule.id
     if rule_id in RESULT_CHECKS:
-        return RESULT_CHECKS[rule_id](case, result)
+        return RESULT_CHECKS[rule_id](case, rule, result)
     pick, answer = result.pick, result.answer
     if pick is None:
         return NO_PICK
@@ -429,9 +459,9 @@ def check_setup(case: Case, deals: Sequence[Deal]) -> list[tuple[str, Outcome]]:
         detail = f"deal has regular {deal.regular}, promo {deal.promo}"
         out.append(("expected prices", Outcome(ok, detail)))
         # The agent's own parse of the size, so a wrong number in cases.yaml fails.
-        cents = deal.cents_per_oz
-        want = Quantity(amount=exp.ounces, unit=exp.unit)
-        ok = deal.quantity == want and cents == exp.cents_per_oz
+        cents = deal.cents_per_unit
+        want = Quantity(amount=exp.amount, unit=exp.unit)
+        ok = deal.quantity == want and cents == exp.cents_per_unit
         detail = f"deal is {deal.size!r} = {deal.quantity}, {cents}¢/oz"
         out.append(("expected size", Outcome(ok, detail)))
     return out
@@ -459,9 +489,7 @@ class Report:
 def grade(case: Case, result: AgentResult) -> Report:
     pick, answer = result.pick, result.answer
     blocks = split_blocks(answer)
-    correct = tuple(
-        (r.id, check_correct(case, r.id, result)) for r in case.correct_when
-    )
+    correct = tuple((r.id, check_correct(case, r, result)) for r in case.correct_when)
     wrong = tuple((r.id, trap(case, r, pick, blocks)) for r in case.wrong_when)
     return Report(tuple(check_setup(case, result.deals)), correct, wrong)
 
@@ -496,9 +524,10 @@ def _money(amount: Decimal | None) -> str:
 
 def _describe(case: Case, deal: PickedDeal) -> str:
     """One line for a picked deal, e.g. "pick_name: $4.49 (sale; regular $4.99)"."""
-    per_oz = f", {deal.cents_per_oz:.2f}¢/{deal.unit}" if deal.cents_per_oz else ""
+    cents = deal.cents_per_unit
+    per_unit = f", {cents:.2f}¢/{deal.unit}" if cents else ""
     sale = f" (sale; regular {_money(deal.regular_price)})" if deal.on_sale else ""
-    return f"{case.name_of(deal.product_id)}: {_money(deal.price)}{sale}{per_oz}"
+    return f"{case.name_of(deal.product_id)}: {_money(deal.price)}{sale}{per_unit}"
 
 
 def print_pick(case: Case, result: AgentResult) -> None:
