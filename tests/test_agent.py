@@ -689,10 +689,10 @@ def test_give_answer_tool_is_strict_and_the_prompt_asks_for_it() -> None:
 
 def test_count_sizes_send_a_price_per_item() -> None:
     eggs = _deal("Large Eggs", "2.49", None, "12 ct")
-    carton = _deal("Organic Eggs", "5.99", None, "12 ct / 24 oz")  # 24 oz total
+    butter = _deal("Butter Sticks", "4.29", "3.49", "4 sticks / 16 oz")  # 16 oz total
 
     assert DealSummary.from_deal(eggs).unit_price == "20.75¢/ct"
-    assert DealSummary.from_deal(carton).unit_price == "49.92¢/ct"
+    assert DealSummary.from_deal(butter).unit_price == "21.81¢/oz"
 
 
 def test_rank_for_term_compares_unit_prices_only_within_one_unit() -> None:

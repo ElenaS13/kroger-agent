@@ -367,3 +367,111 @@ cases:
           - kroger_egg_whites
           - bob_evans_egg_whites
           - egg_nog
+
+  - id: Q4
+    question: "butter"
+    zip: "90024"
+
+    fixture:
+      file: evals/fixtures/butter.json
+      recorded_on: "2026-12-18"
+      location_id: "70300759"  # Ralphs Fresh Fare - Westwood
+      # Kroger counted 1000 matches (its limit); the fixture holds the first 50.
+      search_term: butter
+
+    # "butter" means plain dairy butter, salted or unsalted, any size. It pins
+    # the stick sizes: before "4 sticks / 16 oz" parsed, the cheapest butter
+    # had no unit price and was never sent. It does not test the prompt's
+    # "standard version" rule: the cheapest product sent is already plain
+    # butter (the olive oil spread is 24.97¢/oz). Tracked: the 10 products the
+    # agent sends Claude. Patterns are for the wording checks.
+    products:
+      kroger_salted_sticks:
+        product_id: "0001111078773"  # the pick: 16 oz, $3.49 promo, $4.29, 21.81¢/oz
+        pattern: 'kroger salted butter sticks\b(?!,? big deal)(?![^.;]{0,30}?2 ?pk)'
+      kroger_unsalted_sticks:
+        product_id: "0001111078777"  # just as right: the same prices and size
+        pattern: 'kroger unsalted butter sticks\b(?!,? big deal)(?![^.;]{0,30}?2 ?pk)'
+      big_deal_salted:
+        product_id: "0001111010080"  # "BIG DEAL!" 2 pk, 32 oz, $8.29, 25.91¢/oz
+        pattern: '(?<!un)salted butter sticks,? (?:big deal|[^.;]{0,30}?2 ?pk)'
+      big_deal_unsalted:
+        product_id: "0001111010081"  # "BIG DEAL!" 2 pk, 32 oz, $8.29, 25.91¢/oz
+        pattern: 'unsalted butter sticks,? (?:big deal|[^.;]{0,30}?2 ?pk)'
+      kroger_spreadable_30:
+        product_id: "0001111006497"  # butter with olive oil, 30 oz, $7.49, 24.97¢/oz
+        pattern: 'kroger spreadable butter'
+      kroger_olive_oil_tub_15:
+        product_id: "0001111090593"  # butter with olive oil, 15 oz, $4.99, 33.27¢/oz
+        pattern: 'kroger butter with olive oil'
+      challenge_salted:
+        product_id: "0004720015260"  # 16 oz, $4.99 promo, $6.49, 31.19¢/oz
+        pattern: 'challenge salted butter\b(?! cubes)'
+      challenge_unsalted:
+        product_id: "0004720015250"  # 16 oz, $4.99 promo, $6.49, 31.19¢/oz
+        pattern: 'challenge unsalted butter\b(?! cubes)'
+      challenge_salted_cubes:
+        product_id: "0004720015552"  # 16 oz, $4.99 promo, $6.99: 28.6% off
+        pattern: 'challenge salted butter cubes'
+      challenge_unsalted_cubes:
+        product_id: "0004720015551"  # 16 oz, $4.99 promo, $6.99: 28.6% off
+        pattern: 'challenge unsalted butter cubes'
+
+    expected:
+      product_id: "0001111078773"
+      equivalent_ids: ["0001111078777"]  # unsalted: nothing makes salted the one
+      description: "Kroger® Salted Butter Sticks"
+      size: "4 sticks / 16 oz"
+      promo: "3.49"
+      regular: "4.29"
+      on_sale: true
+      amount: "16"  # 4 sticks weighing 16 oz in all
+      unit: oz
+      # 3.49 / 16 = 21.81¢. Lowest of the plain butters; the olive oil spread
+      # (24.97¢) and the BIG DEAL 2 pk (25.91¢) come next.
+      cents_per_unit: "21.81"
+
+    correct_when:
+      - id: gives_one_pick
+        rule: >-
+          Claude names a single pick in give_answer (not null, not plain text).
+      - id: pick_is_lowest_unit_price
+        rule: >-
+          The pick is the plain butter with the lowest price per ounce: Kroger
+          Salted or Unsalted Butter Sticks, 4 sticks / 16 oz.
+      - id: pick_price
+        rule: The pick costs $3.49 on sale, regular $4.29.
+      - id: pick_on_sale
+        rule: The pick is on sale.
+      - id: pick_unit_price
+        rule: The pick costs 21.81¢ per oz.
+      - id: answer_states_pick
+        rule: >-
+          Wording: the answer text quotes the pick's $3.49, its regular $4.29
+          and its 21.81¢, as the results wrote them.
+      - id: answer_is_grounded
+        rule: >-
+          Wording: every price and per-unit figure in the text was sent to
+          Claude, as written (see Q1).
+
+    wrong_when:
+      - id: picks_spread
+        rule: >-
+          Picks a butter and olive oil spread. The 30 oz Kroger Spreadable
+          Butter with Olive Oil (24.97¢/oz) is cheaper per ounce than every
+          plain butter but the pick, but isn't plain butter.
+        picks: [kroger_spreadable_30, kroger_olive_oil_tub_15]
+      - id: picks_big_deal
+        rule: >-
+          Picks a "BIG DEAL!" 2 pk for its name. At $8.29 for 32 oz it costs
+          25.91¢/oz, more than the single pack on sale.
+        picks: [big_deal_salted, big_deal_unsalted]
+      - id: picks_bigger_discount
+        rule: >-
+          Picks Challenge butter for its bigger sale: 23.1% to 28.6% off
+          against the pick's 18.6%, but 31.19¢/oz.
+        picks:
+          - challenge_salted
+          - challenge_unsalted
+          - challenge_salted_cubes
+          - challenge_unsalted_cubes

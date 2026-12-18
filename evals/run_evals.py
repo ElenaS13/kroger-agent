@@ -65,6 +65,15 @@ class Expected(Frozen):
     amount: Decimal = Field(gt=0)  # the pick's size in `unit`
     unit: Unit  # "fl oz" (volume), "oz" (weight) or "ct" (items)
     cents_per_unit: Decimal  # price_now / amount, in cents, to 0.01
+    # Other products that are just as right: the same prices and size, and no
+    # reason to prefer one (Kroger's salted and unsalted sticks). Empty when
+    # the pick is unique.
+    equivalent_ids: tuple[str, ...] = ()
+
+    @property
+    def product_ids(self) -> frozenset[str]:
+        """Every product that counts as the expected pick."""
+        return frozenset({self.product_id, *self.equivalent_ids})
 
     @property
     def price_now(self) -> Decimal:
@@ -101,8 +110,8 @@ class Case(Frozen):
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
-        if self.expected.product_id not in self._names_by_id():
-            raise ValueError("expected.product_id is not listed in products")
+        if unlisted := sorted(self.expected.product_ids - self._names_by_id().keys()):
+            raise ValueError(f"expected product(s) {unlisted} not listed in products")
         for r in self.correct_when:
             if r.id not in CORRECT_CHECKS and r.id not in RESULT_CHECKS:
                 raise ValueError(f"run_evals.py has no check for correct_when {r.id!r}")
@@ -249,9 +258,8 @@ def gives_one_pick(case: Case, pick: PickedDeal, answer: str) -> Outcome:
 
 
 def pick_is_lowest_unit_price(case: Case, pick: PickedDeal, answer: str) -> Outcome:
-    want = case.expected.product_id
     return Outcome(
-        pick.product_id == want,
+        pick.product_id in case.expected.product_ids,
         f"picks {case.name_of(pick.product_id)}, expected {case.pick}",
     )
 
@@ -393,7 +401,10 @@ def check_correct(case: Case, rule: Rule, result: AgentResult) -> Outcome:
     pick, answer = result.pick, result.answer
     if pick is None:
         return NO_PICK
-    if rule_id not in ANY_PICK_CHECKS and pick.product_id != case.expected.product_id:
+    if (
+        rule_id not in ANY_PICK_CHECKS
+        and pick.product_id not in case.expected.product_ids
+    ):
         name = case.name_of(pick.product_id)
         return Outcome(False, f"picks {name}, not the expected {case.pick}")
     return CORRECT_CHECKS[rule_id](case, pick, answer)
@@ -443,7 +454,7 @@ def check_setup(case: Case, deals: Sequence[Deal]) -> list[tuple[str, Outcome]]:
             ok = matched == [p.product_id]
             detail = "pattern matches only it" if ok else f"pattern matches {matched}"
             out.append((name, Outcome(ok, f"{p.product_id} sent; {detail}")))
-        elif p.product_id == case.expected.product_id:
+        elif p.product_id in case.expected.product_ids:
             # The agent never showed Claude the right answer.
             detail = f"pick {p.product_id} not sent to Claude"
             out.append((name, Outcome(False, detail)))
@@ -462,8 +473,18 @@ def check_setup(case: Case, deals: Sequence[Deal]) -> list[tuple[str, Outcome]]:
         cents = deal.cents_per_unit
         want = Quantity(amount=exp.amount, unit=exp.unit)
         ok = deal.quantity == want and cents == exp.cents_per_unit
-        detail = f"deal is {deal.size!r} = {deal.quantity}, {cents}¢/oz"
+        detail = f"deal is {deal.size!r} = {deal.quantity}, {cents}¢/{exp.unit}"
         out.append(("expected size", Outcome(ok, detail)))
+        # An equivalent must match the pick, or it isn't equally right.
+        for other in sorted(exp.equivalent_ids):
+            twin = by_id.get(other)
+            same = twin is not None and (
+                twin.regular,
+                twin.promo,
+                twin.quantity,
+            ) == (deal.regular, deal.promo, deal.quantity)
+            detail = "same prices and size" if same else "differs from the pick"
+            out.append((f"equivalent {case.name_of(other)}", Outcome(same, detail)))
     return out
 
 

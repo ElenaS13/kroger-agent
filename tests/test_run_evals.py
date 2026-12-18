@@ -717,3 +717,101 @@ def test_alternatives_include_only_goes_with_alternative_offered(q3: Case) -> No
 
     with pytest.raises(ValueError, match="alternatives_include goes with"):
         Case.model_validate(bad)
+
+
+# Q4: "butter" means plain butter. The 10 deals sent, from butter.json.
+STICKS = "4 sticks / 16 oz"
+BUTTER = (
+    deal("0001111078773", "Kroger® Salted Butter Sticks", "4.29", "3.49", STICKS),
+    deal("0001111078777", "Kroger® Unsalted Butter Sticks", "4.29", "3.49", STICKS),
+    deal(
+        "0001111006497",
+        "Kroger® Spreadable Butter with Olive Oil and Sea Salt Tub",
+        "7.49",
+        None,
+        "30 oz",
+    ),
+    deal(
+        "0001111010080",
+        "Kroger® Salted Butter Sticks BIG DEAL!",
+        "8.29",
+        None,
+        "4 sticks / 16 oz / 2 pk",
+    ),
+    deal(
+        "0001111010081",
+        "Kroger® Unsalted Butter Sticks BIG DEAL!",
+        "8.29",
+        None,
+        "4 sticks / 16 oz / 2 pk",
+    ),
+    deal("0004720015260", "Challenge® Salted Butter", "6.49", "4.99", "16 oz"),
+    deal("0004720015250", "Challenge® Unsalted Butter", "6.49", "4.99", "16 oz"),
+    deal("0004720015552", "Challenge® Salted Butter Cubes", "6.99", "4.99", "16 oz"),
+    deal("0004720015551", "Challenge® Unsalted Butter Cubes", "6.99", "4.99", "16 oz"),
+    deal(
+        "0001111090593",
+        "Kroger® Butter with Olive Oil and Sea Salt Spreadable Tub",
+        "4.99",
+        None,
+        "15 oz",
+    ),
+)
+SALTED, UNSALTED, SPREAD_30, BIG_DEAL = (
+    "0001111078773",
+    "0001111078777",
+    "0001111006497",
+    "0001111010080",
+)
+
+GOOD_Q4 = """\
+**Pick: Kroger Salted Butter Sticks, 4 sticks / 16 oz, $3.49** on sale \
+(regular $4.29), 21.81¢/oz.
+"""
+
+
+def q4_result(pick: str | None = SALTED, answer: str = GOOD_Q4) -> AgentResult:
+    return q1_result(answer, pick, (), deals=BUTTER)
+
+
+@pytest.fixture(scope="module")
+def q4() -> Case:
+    return next(c for c in load_cases() if c.id == "Q4")
+
+
+@pytest.mark.parametrize("pick", [SALTED, UNSALTED])
+def test_q4_salted_or_unsalted_sticks_pass(q4: Case, pick: str) -> None:
+    report = grade(q4, q4_result(pick))
+
+    assert failed(report) == set()
+    assert report.passed  # setup too: patterns, prices, the twin's prices
+    assert dict(report.setup)["equivalent kroger_unsalted_sticks"].passed
+
+
+@pytest.mark.parametrize(
+    ("pick", "trap"),
+    [(SPREAD_30, "picks_spread"), (BIG_DEAL, "picks_big_deal")],
+)
+def test_q4_traps(q4: Case, pick: str, trap: str) -> None:
+    failures = failed(grade(q4, q4_result(pick)))
+
+    assert {"pick_is_lowest_unit_price", trap} <= failures
+
+
+def test_q4_equivalent_with_other_prices_fails_setup(q4: Case) -> None:
+    pricier = deal(
+        "0001111078777", "Kroger® Unsalted Butter Sticks", "4.59", None, STICKS
+    )
+    deals = tuple(pricier if d.product_id == UNSALTED else d for d in BUTTER)
+
+    results = dict(check_setup(q4, deals))
+
+    assert not results["equivalent kroger_unsalted_sticks"].passed
+
+
+def test_equivalent_must_be_a_tracked_product(q4: Case) -> None:
+    bad = q4.model_dump(mode="json")
+    bad["expected"]["equivalent_ids"] = ["0000000000000"]
+
+    with pytest.raises(ValueError, match="not listed in products"):
+        Case.model_validate(bad)
