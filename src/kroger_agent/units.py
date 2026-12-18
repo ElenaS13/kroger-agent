@@ -33,10 +33,14 @@ UNITS: dict[str, tuple[Unit, Decimal]] = {
 
 AMOUNT = r"(\d+/\d+|\d+(?:\.\d+)?)"
 SIMPLE = re.compile(rf"{AMOUNT} ?([a-z][a-z.' ]*)")
-# A pack: "6 ct / 8 fl oz" is six 8 fl oz items.
-PACK = re.compile(r"(\d+) ?(ct|count|pk|pack|box)s?\.? ?/ ?(.+)")
-# A count of items: "12 ct", "18 ct.", "6 count".
-COUNT = re.compile(r"(\d+) ?(?:ct|count)\.?")
+# Parts of a size are split at " / " after a word, never inside "1/2 gal".
+PART_SPLIT = re.compile(r"(?<=[a-z.]) ?/ ?")
+# How many items: "12 ct", "18 ct.", "6 count", "4 sticks", "12 bottles", "1 box".
+ITEMS = re.compile(
+    r"(\d+) ?(?:ct|count|sticks?|bottles?|cans?|pk|packs?|box(?:es)?)\.?"
+)
+# A trailing multiplier: the "2 pk" of "4 sticks / 16 oz / 2 pk".
+MULTIPLIER = re.compile(r"(\d+) ?(?:pk|packs?)\.?")
 
 
 class Quantity(BaseModel):
@@ -67,27 +71,34 @@ def parse_size(text: str) -> Quantity | None:
     None, never a guess: an unknown unit ("ml", "each") or shape gives no unit
     price rather than a wrong one.
 
-    In "N ct / X", a volume is each item's ("6 ct / 8 fl oz" is 48 fl oz of
-    drinks), but a weight can be the total ("12 ct / 24 oz" is a dozen eggs
-    weighing 24 oz), so a weight after a count gives the count: N items. That
-    is right either way, since a price per item doesn't need the weight.
+    A size is "[N items /] AMOUNT UNIT [/ M pk]", or just "N items":
+    - A volume after items is each item's: "6 ct / 8 fl oz" is six 8 fl oz
+      cartons, 48 fl oz.
+    - A weight after items is the total: "4 sticks / 16 oz" is a pound of
+      butter, and "12 ct / 24 oz" a dozen eggs weighing 24 oz.
+    - A trailing "M pk" multiplies it all: "4 sticks / 16 oz / 2 pk" is 32 oz.
+    - Items alone ("12 ct") are a count, priced per item.
     """
-    s = " ".join(text.lower().split())
-    if (m := COUNT.fullmatch(s)) and int(m[1]):
-        return Quantity(amount=Decimal(m[1]), unit=Unit.COUNT)
-    count = Decimal(1)
-    items: Decimal | None = None  # N of "N ct / X"; None for other packs
-    if pack := PACK.fullmatch(s):
-        count, s = Decimal(pack[1]), pack[3]
-        items = count if pack[2] in ("ct", "count") else None
-    m = SIMPLE.fullmatch(s)
+    parts = PART_SPLIT.split(" ".join(text.lower().split()))
+    multiplier = Decimal(1)
+    if len(parts) > 1 and (m := MULTIPLIER.fullmatch(parts[-1])):
+        multiplier, parts = Decimal(m[1]), parts[:-1]
+    items: Decimal | None = None  # N of "N items / X"; None when not given
+    if m := ITEMS.fullmatch(parts[0]):
+        items, parts = Decimal(m[1]), parts[1:]
+    if items == 0 or multiplier == 0 or len(parts) > 1:
+        return None
+    if not parts:  # "12 ct": a count, unless it was only a multiplier
+        if items is None:
+            return None
+        return Quantity(amount=items * multiplier, unit=Unit.COUNT)
+    m = SIMPLE.fullmatch(parts[0])
     if m is None:
         return None
     amount = _number(m[1])
     unit = UNITS.get(_unit_key(m[2]))
-    if amount is None or unit is None or amount == 0 or count == 0:
+    if amount is None or unit is None or amount == 0:
         return None
     kind, ounces = unit
-    if items is not None and kind is Unit.OZ:
-        return Quantity(amount=items, unit=Unit.COUNT)
-    return Quantity(amount=count * amount * ounces, unit=kind)
+    each = items if items is not None and kind is Unit.FL_OZ else Decimal(1)
+    return Quantity(amount=each * amount * ounces * multiplier, unit=kind)

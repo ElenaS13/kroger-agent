@@ -25,6 +25,15 @@ from kroger_agent.units import Quantity, Unit, parse_size
         ("64 oz", "64", Unit.OZ),  # bare oz is weight, never assumed fluid
         ("3.52 lb's", "56.32", Unit.OZ),
         ("1 box / 5.3 oz", "5.3", Unit.OZ),
+        ("12 bottles / 8 fl oz", "96", Unit.FL_OZ),  # volume: each item's
+        # Butter (evals/fixtures/butter.json): a weight after items is the total.
+        ("4 sticks / 16 oz", "16", Unit.OZ),
+        ("8 sticks / 16 oz", "16", Unit.OZ),
+        ("4 ct / 16 oz", "16", Unit.OZ),
+        ("4 sticks / 16 oz / 2 pk", "32", Unit.OZ),
+        ("1 lbs", "16", Unit.OZ),
+        # 12 eggs weighing 24 oz in all, not twelve 24 oz items (288 oz).
+        ("12 ct / 24 oz", "24", Unit.OZ),
         ("  1  GAL ", "128", Unit.FL_OZ),
     ],
 )
@@ -43,8 +52,6 @@ def test_parse_size_in_ounces(size: str, amount: str, unit: Unit) -> None:
         ("2 ct", 2),
         ("18 ct.", 18),
         ("6 count", 6),
-        # 12 eggs weighing 24 oz in all, not twelve 24 oz items (288 oz).
-        ("12 ct / 24 oz", 12),
     ],
 )
 def test_parse_size_counts_items(size: str, count: int) -> None:
@@ -58,7 +65,19 @@ def test_count_pack_of_volumes_is_still_each_items_volume() -> None:
 
 @pytest.mark.parametrize(
     "size",
-    ["0 ct", "ct", "1 each", "500 ml", "1 l", "gal", "0 gal", "1/0 gal", "large"],
+    [
+        "0 ct",
+        "ct",
+        "4 sticks / 0 oz",
+        "1 / 2 / 3",
+        "1 each",
+        "500 ml",
+        "1 l",
+        "gal",
+        "0 gal",
+        "1/0 gal",
+        "large",
+    ],
 )
 def test_parse_size_returns_none_rather_than_guessing(size: str) -> None:
     assert parse_size(size) is None
