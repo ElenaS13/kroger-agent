@@ -5,6 +5,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic.alias_generators import to_camel
 
+from kroger_agent.units import Quantity, parse_size
+
 
 class KrogerModel(BaseModel):
     """Base for API data models: maps Kroger's camelCase keys to snake_case."""
@@ -43,6 +45,7 @@ class Price(KrogerModel):
 
 class Item(KrogerModel):
     price: Price | None = None  # absent when not sold at the searched store
+    size: str | None = None  # e.g. "1/2 gal"; absent for some items
 
 
 class Product(KrogerModel):
@@ -51,9 +54,15 @@ class Product(KrogerModel):
     items: tuple[Item, ...] = ()
 
     @property
+    def priced_item(self) -> Item | None:
+        """The first item with a price at the searched store, if any."""
+        return next((i for i in self.items if i.price is not None), None)
+
+    @property
     def price(self) -> Price | None:
         """The first item price Kroger returned for the searched store, if any."""
-        return next((i.price for i in self.items if i.price is not None), None)
+        item = self.priced_item
+        return item.price if item else None
 
 
 # Kroger's pagination.total stops here: a live "coffee" search reported exactly
@@ -92,9 +101,16 @@ class Deal(BaseModel):
     regular: Decimal | None  # None when the product has no price at the store
     promo: Decimal | None  # None when not on sale (no promo, or promo >= regular)
     pct_off: Decimal | None  # None when not on sale; percent, to 0.1
+    # Kroger's size text of the priced item (else the first item); None when
+    # Kroger sent none.
+    size: str | None = None
+    # The size in ounces; None when there is no size or parse_size can't read it.
+    quantity: Quantity | None = None
 
     @classmethod
     def from_product(cls, product: Product) -> "Deal":
+        item = product.priced_item or next(iter(product.items), None)
+        size = item.size if item else None
         price = product.price
         regular = price.regular if price else None
         promo = price.promo if price else None
@@ -111,11 +127,25 @@ class Deal(BaseModel):
             regular=regular,
             promo=promo,
             pct_off=pct_off,
+            size=size,
+            quantity=parse_size(size) if size else None,
         )
 
     @property
     def on_sale(self) -> bool:
         return self.pct_off is not None
+
+    @property
+    def price_now(self) -> Decimal | None:
+        """The sale price when on sale, else the regular price; None if unpriced."""
+        return self.promo if self.promo is not None else self.regular
+
+    @property
+    def per_oz(self) -> Decimal | None:
+        """Dollars per ounce of `quantity.unit` at price_now; None without both."""
+        if self.price_now is None or self.quantity is None:
+            return None
+        return self.price_now / self.quantity.amount
 
 
 class DealSearch(BaseModel):

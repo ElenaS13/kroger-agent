@@ -12,9 +12,10 @@ Python 3.12 project (managed with `uv`, `uv_build` backend, src layout) that wra
 uv sync                                  # install deps + dev group (mypy, pytest, ruff)
 uv run -m kroger_agent.client            # smoke test: token -> nearest store -> product search
 uv run kroger-agent "cheapest eggs?" --zip 90024   # ask Claude; calls the real Kroger and Anthropic APIs
+uv run evals/run_evals.py [Q1]        # golden evals on recorded Kroger data; calls the real Anthropic API
 uv run --extra ui kroger-agent-ui                 # local Streamlit UI; same real API calls per click
 uv run ruff check . && uv run ruff format .
-uv run mypy --strict src tests scripts
+uv run mypy --strict src tests scripts evals
 uv run pytest                            # single test: uv run pytest tests/test_client.py::test_name
 ```
 
@@ -63,6 +64,7 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
 - `KROGER_CLIENT_SECRET`
 - `ANTHROPIC_API_KEY`, for `kroger-agent` only (or sign in with `ant auth login`, which the SDK picks up)
 - `KROGER_TRACE_DIR` (optional): where run traces go; default `~/.kroger-agent/traces`. Not a secret.
+- `KROGER_REPLAY` (optional): path to a fixture from `scripts/record_fixture.py`. When set, Kroger replies come from that file (see `replay.py`). Unset or empty means live mode.
 
 ## Architecture
 
@@ -75,22 +77,39 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
     - Stops on a short page, when `meta.pagination.total` is reached, or at `MAX_PAGES` (5, so 250 products). Hitting the cap logs a warning and sets `capped=True`.
     - Term search is fuzzy and its order can shift between pages, so a product seen twice is kept once, by `product_id`.
     - `best_first` sorts: on sale by `pct_off` (highest first), then other priced, then unpriced. Ties sort by description.
+- `src/kroger_agent/replay.py` is replay mode. `KrogerClient()` reads `KROGER_REPLAY` when it is built and, if set, gives its `httpx.Client` an `httpx.MockTransport` that answers from the fixture, so parsing and paging run as in live mode.
+  - `_get` requests no token and sends no `Authorization` header. The transport answers only `GET /locations` and `GET /products`; anything else raises `ReplayError` (a `LookupError`, so `service.ask` shows its message).
+  - A zip or `location_id` other than the fixture's raises `ReplayError`. A different search term only logs a warning, because Claude picks its own terms; every search gets the recorded results.
+  - `/products` serves slices of the recorded list by `filter.start`/`filter.limit`; past the end is an empty page. A 50-product fixture therefore ends with `capped=False` while `total` stays Kroger's recorded count.
+  - Prices pass through `json.dumps` as JSON numbers, which round-trip exactly, and are parsed into `Decimal` as in live mode.
+  - An autouse fixture in `tests/conftest.py` clears `KROGER_REPLAY`, so a value in the shell can't bypass respx.
+- `evals/` holds the golden evals. `scripts/record_fixture.py TERM ZIP` saves Kroger's raw `/locations` and `/products` replies to `evals/fixtures/<term>.json`. `evals/cases.yaml` lists the cases, and `evals/run_evals.py` runs each through `service.ask` with `KROGER_REPLAY` set to its fixture (Anthropic is called and billed, Kroger is not), then grades the answer in plain code, with no LLM judge.
+  - Each `correct_when` id names a check function in `CORRECT_CHECKS`. Each `wrong_when` trap lists products in `leads_with` / `called_on_sale`. Products are regexes in the case's `products`. Pydantic (`extra="forbid"`) rejects unknown ids, keys and product names.
+  - The "lead" is the first paragraph, list item or table row that names a tracked product; its first-named product is the pick. A pick in a list item counts as no single pick.
+  - Setup checks use `AgentResult.deals`: every tracked product was sent to Claude, each regex matches only its own product's description, and the expected prices match. A trap product the agent didn't send passes (its traps can't fire) if its regex matches nothing sent. A missing pick fails: the agent never showed Claude the answer. Any other setup failure means the case or fixture is wrong.
+  - Only `LEAD_CHECKS` (`leads_with_one_pick`, `pick_is_lowest_per_ounce`) judge whatever the answer leads with. Every other `correct_when` check fails unless the lead is the expected pick, so a sale word about another product can't pass it.
+  - `tests/test_run_evals.py` tests the grader on made-up answers. It never runs the agent.
 - `src/kroger_agent/models.py` holds frozen Pydantic v2 models with only the fields the client uses. Unknown fields are ignored.
   - API models extend `KrogerModel`, which maps Kroger's camelCase keys to snake_case attributes (`locationId` → `location_id`). `Token` is a plain `BaseModel` because the OAuth reply is already snake_case. Its `access_token` is a `SecretStr` with `hide_input_in_errors=True`, so it never appears in reprs or validation errors. Read it only through `client._auth_headers()`.
   - `LocationsResponse` and `ProductsResponse` parse the `{"data": [...]}` wrapper. `ProductsResponse.meta.pagination` is optional, because Kroger's doc examples show `"meta": {}`. Only `total` is modeled, so odd `start`/`limit` values can't fail a search.
   - `Product.product_id` is required, because removing duplicates depends on it. A product without it fails validation, in `search()` too.
   - `DealSearch` (frozen) holds `deals`, `total` (Kroger's `pagination.total` from the last page read, or `None` when Kroger sent none) and `capped`. Kroger's count stops at `KROGER_MAX_TOTAL` (1000), so `total_is_minimum` is true at that value.
   - `Deal` is a frozen plain `BaseModel` that `search_all` builds with `Deal.from_product`; it is not parsed from the API, so it has no camelCase aliases. Its `regular`, `promo` and `pct_off` fields are `Decimal | None`.
+    - `size` is Kroger's size text from the priced item (else the first item), and `quantity` is `units.parse_size(size)`; both `None` when missing or unreadable. `price_now` is the promo when on sale, else regular. `per_oz` is `price_now / quantity.amount` in dollars, `None` without both.
     - A promo that is 0 or not below the regular price means not on sale, so `promo` and `pct_off` are `None`.
     - `pct_off` is rounded half-up to 0.1. With no price at the store, all three are `None`. `on_sale` is `pct_off is not None`.
-  - Prices live on `Product.items[].price` (`regular`, `promo`), stored as `Decimal`. `regular` must be > 0 and `promo` >= 0; Kroger's promo `0` ("no promotion") is turned into `None`. `items` is a tuple. A price can be missing, so `Item.price` is optional. `Product.price` returns the first price found, or `None`.
+  - Prices live on `Product.items[].price` (`regular`, `promo`), stored as `Decimal`. `regular` must be > 0 and `promo` >= 0; Kroger's promo `0` ("no promotion") is turned into `None`. `items` is a tuple. A price can be missing, so `Item.price` is optional. `Item.size` is optional too. `Product.priced_item` is the first item with a price; `Product.price` is its price, or `None`.
+- `src/kroger_agent/units.py:parse_size` turns Kroger's size text into a `Quantity` in ounces. It reads gal/gallon, qt/quart, pt/pint, fl oz, oz, lb (plurals, `lb's`), fractions (`1/2 gal`), decimals, and packs (`6 ct / 8 fl oz` = 48 fl oz).
+  - `Unit.FL_OZ` (volume) and `Unit.OZ` (weight) are never compared. A bare `oz` is weight, though Kroger writes some liquids that way.
+  - Anything else (`ct`, `ml`, `each`, zero amounts) gives `None`, so no per-ounce price, never a guess. `tests/test_units.py` lists the formats seen in real replies.
 - Token caching: `KrogerClient` reuses its token until `expires_in - min(60, expires_in // 2)` seconds after it was requested. The margin is capped at half so short-lived tokens aren't refreshed on every call.
   - Times use an injectable monotonic `clock` (default `time.monotonic`). Expiry is relative to Kroger's `expires_in`, so clock skew with Kroger doesn't matter.
   - On a 401, `_get` drops the cached token, gets a new one and retries **once**. A second 401 raises.
   - Tests pass a `FakeClock` and move `clock.now` instead of waiting.
 - Tests (`tests/`) mock all HTTP with respx's `respx_mock` fixture, which fails on any request that isn't mocked. An autouse fixture in `tests/conftest.py` sets fake `KROGER_CLIENT_ID`/`KROGER_CLIENT_SECRET` for every test with `monkeypatch`. Because nothing loads `.env` on import, the real values never reach the tests.
 - `.pre-commit-config.yaml` pins remote hooks to full commit SHAs, with the version in a `# frozen:` comment. `tests/test_precommit_config.py` fails if a `rev:` is a tag. Update with `uv run pre-commit autoupdate --freeze`, then check the result: it picks the newest tag reachable from each repo's default branch, which can be older than the newest release.
-- `scripts/` holds repo tooling that isn't part of the `kroger_agent` package. pytest finds it through `pythonpath = ["scripts"]` in `pyproject.toml`, and mypy checks it. Tests for `release_update.py` mock GitHub with respx. They replace the Anthropic client with a fake object, because the SDK sends through `httpx2`, which respx doesn't intercept.
+  - `check-added-large-files` (500 KB) skips `evals/fixtures/`, because fixtures are Kroger's raw replies and can't be trimmed. The local mypy hook checks `src tests scripts evals`, like CI.
+- `scripts/` holds repo tooling that isn't part of the `kroger_agent` package. pytest finds it through `pythonpath = ["scripts", "evals"]` in `pyproject.toml`, and mypy checks it. Tests for `release_update.py` mock GitHub with respx. They replace the Anthropic client with a fake object, because the SDK sends through `httpx2`, which respx doesn't intercept.
 - CI (`.github/workflows/ci.yml`) runs on PRs and pushes to `main` with a read-only token and no secrets. It runs `uv sync --locked`, the four local checks (ruff check, ruff format --check, mypy --strict, pytest) and `pip-audit` on the exported lock file. Every `uses:` must be `owner/repo@<40-char SHA>  # vX.Y.Z`; `tests/test_github_actions.py` fails otherwise. Dependabot (`.github/dependabot.yml`) updates uv deps and the action pins weekly.
 - Two AI review workflows run on every PR from this repo. Both skip forks and Dependabot PRs, which get no secrets. Both use the `ANTHROPIC_API_KEY` secret with `claude-opus-5-5`, a read-only contents token plus `pull-requests: write` to post comments, and cancel the older run on a new push.
   - `claude-review.yml` (`anthropics/claude-code-action`) checks the diff against this file's Standards and Review checklist, and posts inline comments. It uses `github_token` instead of the Claude GitHub App, so it needs no `id-token` permission. It is limited by `--max-turns 15` and can't push or approve.
@@ -102,12 +121,12 @@ Credentials come from environment variables. Entry points (`kroger_agent:main` a
 - `src/kroger_agent/agent.py` holds `run_agent_with_deals(question, zip_code, *, client, kroger) -> AgentResult`, a hand-written tool-use loop on `client.messages.create` (no framework, no Tool Runner). `run_agent` (same arguments) returns just `.answer`.
   - `AgentResult.deals` holds every `Deal` sent to Claude in a successful `search_deals` result (up to `MAX_DEALS` per search), each `product_id` once, sorted by `best_first`. It can hold more items than the answer mentions.
   - `MODEL` (`claude-haiku-5-5`) is the one place to switch models. Haiku 5.5 has no server-side refusal fallback, so requests send no `fallbacks`; add `fallbacks="default"` if `MODEL` moves to Sonnet/Opus 5.5. No `tool_choice` is sent, because forcing a tool returns a 400 on Opus/Sonnet 5.5.
-  - One tool, `search_deals(term)` (`strict: true`), wraps `search_all`. The store is found once from the zip, so Claude can't pick a `location_id`.
+  - One tool, `search_deals(term)` (`strict: true`), wraps `search_all`. `rank_for_term` picks the `MAX_DEALS` sent: most words of the term in the description first (plural `s` ignored), then lowest `per_oz`; unpriced or unsized deals go last within their relevance, and ties keep `best_first` order. It ranks in the agent, not by Kroger's fuzzy order, which in replay belongs to the recorded term. The store is found once from the zip, so Claude can't pick a `location_id`.
   - Each turn appends the whole `response.content`, because thinking (on by default) must go back unchanged. All `tool_result`s of a turn go back in one user message.
   - `end_turn` returns the text. `refusal`, `max_tokens`, any other stop reason, an empty answer, or `MAX_TURNS` (8) calls raise `AgentError`.
   - Tool failures (unknown tool, invalid input, Kroger HTTP or network errors) go back as `is_error` results with a short message, never raised mid-loop.
-  - Results carry Kroger's `total`, `total_is_minimum`, `capped`, and up to `MAX_DEALS` (10) `DealSummary`s: description plus money as `"$1.99"` strings (`:.2f`), with no `product_id` and no floats.
-  - The system prompt says: every price must come from a `search_deals` result; when `capped`, say "showing top results", the biggest discounts among the first `MAX_PAGES * PAGE_SIZE` (250) matches, never "first results"; say "at least <total>" when `total_is_minimum`; state no count when `total` is null; no per-unit price comparisons unless every compared item's size is in the results.
+  - Results carry Kroger's `total`, `total_is_minimum`, `capped`, and up to `MAX_DEALS` (10) `DealSummary`s: description, money as `"$1.99"` strings (`:.2f`), `size`, and `price_per_oz` as cents at the current price (`"3.51¢/fl oz"`, `None` when unpriced or unsized), with no `product_id` and no floats.
+  - The system prompt says: every price must come from a `search_deals` result; when `capped`, say "showing top results", the closest matches with the lowest price per ounce among the first `MAX_PAGES * PAGE_SIZE` (250) matches, never "first results"; say "at least <total>" when `total_is_minimum`; state no count when `total` is null; lead with one pick, the matching deal with the lowest `price_per_oz`, with its size, current price, whether it's a sale price and its `price_per_oz` as given; a big discount alone doesn't make the pick; compare `price_per_oz` only within one unit and never compute one.
 - `src/kroger_agent/service.py:ask(question, zip_code) -> AgentResult` is the one entry the CLI and UI share, so their error handling can't drift. Callers load `.env` first.
   - Before any call it checks the client's `api_key`, `auth_token` and `credentials`. With none set it raises `UserError(NO_CREDENTIALS)`, because the SDK would raise a bare `TypeError` on the first request.
   - `LookupError`, `AgentError`, `anthropic.AnthropicError` and `httpx.HTTPError` become a `UserError` whose text is one safe line. For API errors, `describe` gives only the error type and HTTP status, never the exception text, so keys and headers can't leak. `KeyError` is re-raised with its traceback, since it's a `LookupError` but means a bug or a missing env var.

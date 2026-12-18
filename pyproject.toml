@@ -33,13 +33,15 @@ dev = [
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
+    "pyyaml>=6.0.4",
     "respx>=0.23.1",
     "ruff>=0.17.7",
     "streamlit>=1.58",
+    "types-pyyaml>=6.0.12.20261217",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["scripts"]  # lets tests import repo scripts such as release_update
+pythonpath = ["scripts", "evals"]  # lets tests import repo scripts and evals/run_evals
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "S", "PT", "DTZ"]

@@ -164,3 +164,58 @@ def test_deal_search_total_is_minimum_at_krogers_limit(
 ) -> None:
     found = DealSearch(deals=(), total=total, capped=False)
     assert found.total_is_minimum is is_minimum
+
+
+def _sized_deal(items: str) -> Deal:
+    return Deal.from_product(
+        Product.model_validate_json(
+            f'{{"productId": "1", "description": "Milk", "items": {items}}}'
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("items", "size", "per_oz"),
+    [
+        # Sale price per ounce: 4.49 / 128 fl oz.
+        (
+            '[{"size": "1 gal", "price": {"regular": 4.99, "promo": 4.49}}]',
+            "1 gal",
+            Decimal("4.49") / 128,
+        ),
+        # Not on sale: regular price per ounce.
+        (
+            '[{"size": "1/2 gal", "price": {"regular": 3.19, "promo": 0}}]',
+            "1/2 gal",
+            Decimal("3.19") / 64,
+        ),
+        # Size Kroger sent but parse_size can't read: no per-ounce price.
+        ('[{"size": "12 ct", "price": {"regular": 3.19}}]', "12 ct", None),
+        # No size at all.
+        ('[{"price": {"regular": 3.19}}]', None, None),
+        # No price: size kept, no per-ounce price.
+        ('[{"size": "1 gal"}]', "1 gal", None),
+        # The size comes from the priced item, not the first item.
+        (
+            '[{"size": "1 pt"}, {"size": "1 qt", "price": {"regular": 2.00}}]',
+            "1 qt",
+            Decimal("2.00") / 32,
+        ),
+    ],
+)
+def test_deal_size_and_per_ounce_price(
+    items: str, size: str | None, per_oz: Decimal | None
+) -> None:
+    deal = _sized_deal(items)
+
+    assert deal.size == size
+    assert deal.per_oz == per_oz
+    assert deal.per_oz is None or isinstance(deal.per_oz, Decimal)
+
+
+def test_item_size_is_optional() -> None:
+    product = Product.model_validate_json(
+        b'{"productId": "1", "description": "Milk", "items": [{}]}'
+    )
+
+    assert product.items[0].size is None
